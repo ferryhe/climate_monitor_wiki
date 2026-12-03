@@ -31,18 +31,30 @@ from .schema import apply_migrations, reconcile_pdf_article_links
 
 def validate_source_coverage(bundle: dict[str, Any]) -> None:
     """Replay evidence and judgments from the original bytes before any write."""
-    if "source_coverage" not in bundle:
-        return  # Legacy v1 bundles remain supported by the original writer.
     from climate_monitor.pdf_intake import (
-        _read_pdf, _article_records,
+        PDF_INTAKE_V2, PDF_INTAKE_V3, _read_pdf, _article_records,
         build_source_coverage, reconcile_source_coverage,
     )
+    has_actions = bundle.get("schema_version") == PDF_INTAKE_V3
+    calendar_continuations = bundle.get("schema_version") in (PDF_INTAKE_V2, PDF_INTAKE_V3)
+    calendar_items = bundle.get("calendar_items", [])
+    if not has_actions and {"calendar_action_items", "calendar_action_pdf_base64"}.intersection(bundle):
+        raise RegistryInputError("Edition 6 calendar actions require their own intake bundle version")
+    if "source_coverage" not in bundle:
+        if calendar_continuations or any(isinstance(item, dict)
+            and {"calendar_fragments", "calendar_action"}.intersection(item) for item in calendar_items):
+            raise RegistryInputError("calendar continuation requires replayable source coverage")
+        return  # Legacy v1 bundles remain supported by the original writer.
+    if calendar_continuations and any(item.get("type_safe_classification") is not None
+        for items in (bundle["articles"], calendar_items) for item in items):
+        raise RegistryInputError("calendar continuation cannot change source classifications")
     documents = []
     for document in bundle["documents"]:
         raw = base64.b64decode(document["source"]["original_pdf_base64"], validate=True)
         if hashlib.sha256(raw).hexdigest() != document["source"]["sha256"]:
             raise RegistryInputError("coverage original PDF hash differs")
-        original = _read_pdf(Path(document["source"]["filename"]), raw_pdf=raw)
+        original = _read_pdf(Path(document["source"]["filename"]), raw_pdf=raw,
+            calendar_continuations=calendar_continuations)
         for key, value in original["source"].items():
             if key not in {"path", "filename", "source_observations"} and document["source"].get(key) != value:
                 raise RegistryInputError("coverage source metadata differs from original PDF")
@@ -67,6 +79,15 @@ def validate_source_coverage(bundle: dict[str, Any]) -> None:
     calendar_items = [item for document in documents for item in document["calendar_items"]]
     if raw_calendar(calendar_items) != raw_calendar(bundle["calendar_items"]):
         raise RegistryInputError("coverage calendar original text, hashes or source fields differ from PDF")
+    if has_actions:
+        from climate_monitor.edition6_calendar_actions import recover_calendar_actions
+
+        try:
+            official = base64.b64decode(bundle["calendar_action_pdf_base64"], validate=True)
+            if len(documents) != 1 or recover_calendar_actions(calendar_items, official) != bundle["calendar_action_items"]:
+                raise ValueError("calendar actions do not replay from both original PDFs")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RegistryInputError(f"invalid Edition 6 calendar actions: {exc}") from exc
     articles = _article_records(documents)
     def raw_articles(items):
         return [{key: ([{field: value for field, value in occurrence.items() if field != "management_batch_id"}
@@ -75,7 +96,7 @@ def validate_source_coverage(bundle: dict[str, Any]) -> None:
     if raw_articles(articles) != raw_articles(bundle["articles"]):
         raise RegistryInputError("coverage article original text, hashes or source fields differ from PDF")
     replay = dict(bundle, articles=articles, calendar_items=calendar_items,
-        source_coverage=build_source_coverage(documents, articles))
+        source_coverage=build_source_coverage(documents, articles, calendar_continuations=calendar_continuations))
     try:
         for source in bundle["source_coverage"]:
             for entry in source["entries"]:
@@ -88,13 +109,18 @@ def validate_source_coverage(bundle: dict[str, Any]) -> None:
 
 
 def _persist_source_coverage(connection, bundle, now, article_matches, calendar_matches):
-    from climate_monitor.pdf_intake import _coverage_id
+    from climate_monitor.pdf_intake import PDF_COVERAGE_V2, _coverage_id
+    from .publication import _identity_aliases, canonical_entity
+
+    identity_aliases = None
     for source in bundle.get("source_coverage", []):
         coverage_id = _coverage_id("pdf-coverage-", source)
         if connection.execute("SELECT 1 FROM pdf_source_coverage WHERE coverage_id=?", (coverage_id,)).fetchone():
             continue
         histories = [json.loads(row[0]) for row in connection.execute(
             "SELECT coverage_json FROM pdf_source_coverage WHERE document_sha256=? ORDER BY rowid", (source["source_document_sha256"],))]
+        if histories and histories[-1]["schema_version"] == PDF_COVERAGE_V2 and source["schema_version"] != PDF_COVERAGE_V2:
+            raise RegistryInputError("stored PDF coverage judgment changed; re-read after calendar continuation")
         latest_revisions = {}
         for history in histories:
             for entry in history["entries"]:
@@ -104,6 +130,15 @@ def _persist_source_coverage(connection, bundle, now, article_matches, calendar_
             previous = latest_revisions.get(entry["entry_id"], [])
             if entry["revisions"] and entry["revisions"][:len(previous)] != previous:
                 raise RegistryInputError("stored PDF coverage judgment changed; re-read before appending")
+        if histories and histories[-1]["schema_version"] != source["schema_version"]:
+            if latest_revisions:
+                raise RegistryInputError("calendar continuation cannot replace a reviewed PDF coverage ledger")
+            previous = histories[-1]
+            if (any(source[key][:len(previous[key])] != previous[key] for key in ("bindings", "entries"))
+                    or any(source[key].get(identity) != value for key in ("observation_bindings", "localization_gaps")
+                        for identity, value in previous[key].items())
+                    or source["unlocalized_native_links"] != previous["unlocalized_native_links"]):
+                raise RegistryInputError("calendar continuation must replay the existing PDF coverage exactly; use the original PDF parser environment")
         baselines = []
         occurrence_bindings = {}
         for article in bundle["articles"]:
@@ -118,8 +153,10 @@ def _persist_source_coverage(connection, bundle, now, article_matches, calendar_
         for article in bundle["articles"]:
             if not any(item["source_document_sha256"] == source["source_document_sha256"] for item in article["occurrences"]):
                 continue
-            from .publication import canonical_entity
-            kind, identity = canonical_entity(connection, "pdf_article", article["article_id"])
+            if identity_aliases is None:
+                identity_aliases = _identity_aliases(connection)
+            kind, identity = canonical_entity(connection, "pdf_article", article["article_id"],
+                identity_aliases=identity_aliases)
             row = connection.execute("""SELECT p.published_candidate_sha256,c.snapshot_json FROM registry_publication p
                 JOIN registry_candidates c ON c.candidate_sha256=p.published_candidate_sha256
                 WHERE p.entity_kind=? AND p.entity_id=?""", (kind, identity)).fetchone()
@@ -229,8 +266,12 @@ def _existing_occurrence_ids(
     return article_matches, calendar_matches
 
 
-def persist_pdf_intake(database: Path, backup_dir: Path, bundle: dict[str, Any]) -> dict[str, Any]:
-    """Atomically append a parsed PDF bundle to an existing Registry."""
+def persist_pdf_intake(
+    database: Path, backup_dir: Path, bundle: dict[str, Any], *, expected_database_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Append under the writer lock. Pinned calls also return the committed file SHA-256."""
+    from climate_monitor.pdf_intake import PDF_INTAKE_V1, PDF_INTAKE_V2, PDF_INTAKE_V3
+
     database, backup_dir = database.resolve(), backup_dir.resolve()
     if not database.is_file():
         raise RegistryInputError(f"registry database does not exist: {database}")
@@ -243,11 +284,14 @@ def persist_pdf_intake(database: Path, backup_dir: Path, bundle: dict[str, Any])
     documents = bundle.get("documents")
     articles = bundle.get("articles")
     calendar_items = bundle.get("calendar_items")
-    if bundle.get("schema_version") != "climate-pdf-intake.v1" or not all(
+    if bundle.get("schema_version") not in (PDF_INTAKE_V1, PDF_INTAKE_V2, PDF_INTAKE_V3) or not all(
         isinstance(items, list) for items in (documents, articles, calendar_items)
     ):
         raise RegistryInputError("unsupported or malformed PDF intake bundle")
+    calendar_continuations = bundle["schema_version"] in (PDF_INTAKE_V2, PDF_INTAKE_V3)
     validate_source_coverage(bundle)
+    actions = bundle.get("calendar_action_items", [])
+    calendar_items = [*calendar_items, *actions]
     original_pdfs = {}
     pdf_metadata_json_by_sha = {}
     source_observations_by_sha = {}
@@ -290,6 +334,8 @@ def persist_pdf_intake(database: Path, backup_dir: Path, bundle: dict[str, Any])
                 + ", ".join(path.name for path in sidecars)
             )
         fingerprint = _file_sha256(database)
+        if expected_database_sha256 is not None and fingerprint != expected_database_sha256:
+            raise RegistryLockError("registry does not match the expected SHA-256 for PDF intake")
         source = _read_only_connection(database)
         try:
             _validate_database(source)
@@ -325,6 +371,7 @@ def persist_pdf_intake(database: Path, backup_dir: Path, bundle: dict[str, Any])
                 apply_migrations(connection)
                 connection.execute("PRAGMA foreign_keys = ON")
                 added = {"documents": 0, "article_occurrences": 0, "calendar_items": 0}
+                added_calendars = set()
                 connection.execute("BEGIN IMMEDIATE")
                 try:
                     existing_documents = sum(
@@ -337,6 +384,10 @@ def persist_pdf_intake(database: Path, backup_dir: Path, bundle: dict[str, Any])
                     existing_article_ids, existing_calendar_ids = _existing_occurrence_ids(
                         connection, documents, articles, calendar_items
                     )
+                    for item in actions:
+                        parent = item["calendar_action"]["parent_occurrence_id"]
+                        if existing_calendar_ids.get(parent, parent) != parent:
+                            raise RegistryInputError("Edition 6 calendar action parent differs from the stored occurrence")
                     known_hashes = set()
                     for document in documents:
                         source_info = document["source"]
@@ -390,6 +441,9 @@ def persist_pdf_intake(database: Path, backup_dir: Path, bundle: dict[str, Any])
                             )
 
                     for article in articles:
+                        if calendar_continuations and all(occurrence["occurrence_id"] in existing_article_ids
+                            for occurrence in article["occurrences"]):
+                            continue
                         classification = article.get("type_safe_classification")
                         connection.execute(
                             """INSERT INTO pdf_intake_articles (
@@ -457,6 +511,7 @@ def persist_pdf_intake(database: Path, backup_dir: Path, bundle: dict[str, Any])
                         )
                         added["calendar_items"] += cursor.rowcount
                         if cursor.rowcount:
+                            added_calendars.add(("pdf_meeting", item["event_id"]))
                             from .acquisition_review import record_knowledge
                             from climate_monitor.meeting_fields import pdf_meeting_fields, MEETING_FIELDS
                             normalized = pdf_meeting_fields(stored_item)
@@ -474,7 +529,10 @@ def persist_pdf_intake(database: Path, backup_dir: Path, bundle: dict[str, Any])
                             )
                     _persist_source_coverage(connection, bundle, now, existing_article_ids, existing_calendar_ids)
                     from .publication import stage_entities
-                    stage_entities(connection)
+                    if not calendar_continuations or added["article_occurrences"]:
+                        stage_entities(connection)
+                    elif added_calendars:
+                        stage_entities(connection, entities=added_calendars)
                     from .display import refresh_display
                     refresh_display(connection)
                     connection.commit()
@@ -486,14 +544,18 @@ def persist_pdf_intake(database: Path, backup_dir: Path, bundle: dict[str, Any])
             finally:
                 connection.close()
 
+            committed_sha256 = _file_sha256(candidate) if expected_database_sha256 is not None else None
             if _sqlite_sidecars(database) or _file_sha256(database) != fingerprint:
                 raise RegistryLockError("live Registry changed while PDF intake was prepared")
             _preserve_database_metadata(candidate, live_metadata)
             os.replace(candidate, database)
             _fsync_parent(database)
-            return {"status": "updated", "schema_version": LATEST_SCHEMA_VERSION,
-                    "added": added, "new_documents": added["documents"],
-                    "existing_documents": existing_documents, "backup": str(backup)}
+            receipt = {"status": "updated", "schema_version": LATEST_SCHEMA_VERSION,
+                       "added": added, "new_documents": added["documents"],
+                       "existing_documents": existing_documents, "backup": str(backup)}
+            if committed_sha256 is not None:
+                receipt["committed_database_sha256"] = committed_sha256
+            return receipt
         except (RegistryInputError, RegistryBuildError, RegistryLockError):
             raise
         except Exception as exc:

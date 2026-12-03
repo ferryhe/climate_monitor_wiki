@@ -1306,10 +1306,20 @@ def test_new_web_and_search_writer_wait_for_native_approval(tmp_path,monkeypatch
         seed_verified_articles(db)
         stage_entities(db)
     _approve_native_packet(database,runs/"registry-review",tmp_path/"hermes.sqlite3","cron_"+source_kind)
-    ready=writer.process_next()
+    from climate_registry import pdf_pipeline
+    with monkeypatch.context() as native:
+        def reject_prepared_manifest(*_):
+            pytest.fail("native HTTP activation loaded the prepared Chat manifest")
+
+        native.setattr(pdf_pipeline, "load_projection_manifest", reject_prepared_manifest)
+        ready = writer.process_next()
     assert ready["chat_ready"] is True
+    generation, metadata = writer._active_projection()
+    web_items = pdf_pipeline.load_projection_manifest(generation, metadata)["web_items"]
+    assert len(web_items) == 1 and web_items[0]["publication_date"] is None
+    assert web_items[0]["publication_date_evidence"] == {}
     assert _reader(database,tmp_path).articles()["pagination"]["total"] == 1
-    assert any("Evidence" in page.read_text(encoding="utf-8") for page in (runtime/"generations"/ready["generation_id"]).glob("article-*.md"))
+    assert any("Evidence" in page.read_text(encoding="utf-8") for page in generation.glob("article-*.md"))
     _assert_queued_chat_stays_activated(writer, responder, database, queue)
 
 
@@ -1691,6 +1701,13 @@ def test_existing_writer_polls_approved_revision_and_retries_reload_after_restar
     with pytest.raises(ValueError, match="frozen task binding"):
         api_server._selected_pdf_projection()
     monkeypatch.setenv("CLIMATE_REGISTRY_DB", str(database))
+    snapshot = Path(active["public_registry_snapshot"])
+    saved_snapshot = snapshot.read_bytes()
+    snapshot.write_bytes(saved_snapshot + b"tampered")
+    with pytest.raises(RuntimeError, match="snapshot is invalid"):
+        api_server._selected_pdf_projection()
+    assert client.post("/api/reload", headers={"X-Reload-Token": "writer-fixture-only"}).status_code == 409
+    snapshot.write_bytes(saved_snapshot)
     historical = {key: value for key, value in active.items() if not key.startswith("public_registry_")}
     atomic_write_json(queue / "active.json", historical)
     assert writer().process_next()["chat_ready"]  # Upgrade an older modern generation once.
@@ -3413,7 +3430,7 @@ def test_successful_reload_prewarms_categories_but_failed_reload_does_not(tmp_pa
     monkeypatch.setattr(api_server, "RELOAD_TOKEN", "")
     monkeypatch.setattr(api_server, "PDF_RUNTIME_WIKI_DIR", None)
     monkeypatch.setattr(api_server, "_configured_pdf_queue", lambda: None)
-    monkeypatch.setattr(api_server, "_selected_pdf_projection", lambda: (None, None))
+    monkeypatch.setattr(api_server, "_selected_pdf_projection", lambda **_: (None, None))
     monkeypatch.setattr(api_server.responder.kb, "reload", lambda: None)
     monkeypatch.setattr(api_server, "_public_config", lambda: {})
     monkeypatch.setattr(api_server, "_warm_registry_list_cache", lambda: calls.append("warm"))
@@ -3448,7 +3465,7 @@ def test_successful_reload_prepares_wal_keywords_before_first_read(tmp_path, mon
     monkeypatch.setattr(api_server, "RELOAD_TOKEN", "")
     monkeypatch.setattr(api_server, "PDF_RUNTIME_WIKI_DIR", None)
     monkeypatch.setattr(api_server, "_configured_pdf_queue", lambda: None)
-    monkeypatch.setattr(api_server, "_selected_pdf_projection", lambda: (None, None))
+    monkeypatch.setattr(api_server, "_selected_pdf_projection", lambda **_: (None, None))
     monkeypatch.setattr(api_server, "_range_report_overlay", lambda: (None, None, None))
     monkeypatch.setattr(api_server.responder.kb, "reload", lambda: None)
     monkeypatch.setattr(api_server, "_public_config", lambda: {})

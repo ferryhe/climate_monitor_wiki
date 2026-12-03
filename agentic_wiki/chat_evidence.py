@@ -17,10 +17,18 @@ from typing import Any
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from climate_monitor.meeting_fields import key_date_label
+
 ZONE = ZoneInfo("America/New_York")
 URLS = re.compile(r"https?://[^\s<>\]\)]+")
 ISO_DATES = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
-MEETINGS = re.compile(r"\b(meetings?|conferences?|deadlines?|consultations?|expert.review|opportunit\w*|upcoming|agenda)\b", re.I)
+EFFECTIVE_DATES = r"\b(?:effective dates?|takes? effect|enters? into force)\b|生效日期|何时生效"
+SUBMISSION_DEADLINES = r"\bsubmission deadlines?\b|提交截止"
+NOMINATION_DEADLINES = r"\b(?:expert )?nomination deadlines?\b|提名截止"
+PLANNED_REPORT_DATES = r"\bplanned report availability\b|计划(?:提供报告|报告提供)"
+KEY_DATE_QUERIES = "|".join((EFFECTIVE_DATES, SUBMISSION_DEADLINES, NOMINATION_DEADLINES, PLANNED_REPORT_DATES))
+MEETINGS = re.compile(r"\b(meetings?|conferences?|deadlines?|consultations?|expert.review|opportunit\w*|upcoming|agenda)\b|"
+    + KEY_DATE_QUERIES, re.I)
 RECENT = re.compile(r"\b(new|added|materially updated|newly|recent(?:ly)?(?:\s+updated)?)\b.*\b(reports?|articles?|publications?|content)\b|\b(reports?|articles?|content)\b.*\b(added|materially updated|recently updated)\b|\b(?:articles?|reports?|publications?)\b.*\bpublished\b.*(?:\b(?:last|past|recent|from)\b|\d{4}-\d{2})|最近.{0,12}(?:新增|更新|发布|修订).{0,12}(?:内容|文章|报告)|(?:内容|文章|报告).{0,12}(?:新增|更新|发布|修订)", re.I)
 KNOWLEDGE_CHANGE = re.compile(r"\b(added|ingested|updated)\b|\bmaterial(?:ly)?[-\s]+updates?\b", re.I)
 REFERENCES = re.compile(r"\b(its?|that|this|second|first|third|above|previous|former|latter)\b", re.I)
@@ -503,6 +511,10 @@ class EvidenceTurn:
             source["article_id"] = article_id
             source["article_source"] = item.get("article_source") or ("pdf" if kind == "pdf_article" else "registry")
         source["date_kind"] = "wiki_document_date" if kind == "wiki" else "event_start" if kind == "meeting" and item.get("start_date") else "publication_date" if item.get("publication_date") else "unknown"
+        if kind == "meeting" and key_date_label(item):
+            source.update({key: item[key] for key in ("event_type", "deadline_type", "start_date", "deadline_date",
+                "date_precision", "deadline_derivation") if item.get(key)})
+            source.update(date=item.get("start_date") or item["deadline_date"], date_kind="event_date")
         if article_id or (kind == "wiki" and "content_date_basis" in item):
             from climate_registry.article_dates import CONTENT_DATE_FIELDS
             source.update({key: item[key] for key in CONTENT_DATE_FIELDS if key in item})
@@ -527,6 +539,15 @@ class EvidenceTurn:
                 value["dates"] = {"event_start": item.get("start_date"), "event_end": item.get("end_date"),
                     "precision": item.get("date_precision"), "deadlines": [{"type": row.get("deadline_type"), "date": row.get("deadline_date"), "urls": source_urls(row)}
                         for row in [item, *(item.get("pdf_observations") or [])] if row.get("deadline_date")], "knowledge_version": version}
+                if label := key_date_label(item):
+                    value["dates"].update(label=label, source_wording=item.get("raw_date"))
+                    if basis := item.get("deadline_derivation"):
+                        value["dates"]["deadline_derivation"] = basis
+                    if item.get("event_type") == "effective_date":
+                        value["dates"]["effective_date"] = value["dates"].pop("event_start")
+                    elif item.get("event_type") == "planned_report_availability":
+                        value["dates"]["planned_report_availability"] = item.get("deadline_date")
+                        value["dates"]["deadlines"] = []
             else:
                 value["date_kind"] = source["date_kind"]
             self.candidates[stable] = value
@@ -744,16 +765,24 @@ class EvidenceTurn:
 
     def meeting_text(self, item, chronology):
         from climate_monitor.meetings import _date_bounds
+        from climate_monitor.meeting_fields import deadline_derivation_text
         fields = ("event_type", "organizer", "start_date", "end_date", "raw_date", "date_precision",
             "raw_time_text", "event_timezone", "location", "online_url", "status", "verification_status", "relevance_reason")
         text = "\n".join(f"{key}: {item.get(key) or 'unknown'}" +
             (" (stored approved status; not current verification)" if key == "status" else "") for key in fields)
+        if label := key_date_label(item):
+            text = f"{label}: {item.get('start_date') or item['deadline_date']}\n" + text
+        if basis := deadline_derivation_text(item):
+            text += f"\nDeadline derivation: {basis}. Official session schedule: {item['deadline_derivation']['anchor_url']}"
         if item.get("authority") == "human_override":
             text += "\nDate authority: human_override; source not verified; instruction reference: " + item["instruction_reference"]
+        if item.get("event_type") == "planned_report_availability":
+            return text
         deadlines = []
         for observation in [item, *(item.get("pdf_observations") or [])]:
             if observation.get("deadline_date"):
-                value = (observation.get("deadline_type") or "unknown type", observation["deadline_date"], tuple(source_urls(observation)))
+                value = (key_date_label(observation) or observation.get("deadline_type") or "unknown type",
+                    observation["deadline_date"], tuple(source_urls(observation)))
                 if value not in deadlines:
                     deadlines.append(value)
         as_of = self.now.astimezone(ZONE).date()
@@ -768,16 +797,21 @@ class EvidenceTurn:
             except ValueError:
                 expired.append(False)
                 timing = "timing unknown; cannot classify this deadline"
-            deadline_lines.append(f"{kind}: {at} [{timing}] ({', '.join(urls) or 'source not recorded'})")
+            label = "Submission deadline" if kind == "submission" else kind
+            deadline_lines.append(f"{label}: {at} [{timing}] ({', '.join(urls) or 'source not recorded'})")
         text += "\nDeadlines: " + ("; ".join(deadline_lines) or "unknown")
         for source in item.get("sources") or []:
             for field in ("date_evidence", "deadline_evidence", "status_evidence"):
                 if source.get(field):
                     text += f"\nSource {field} ({source.get('source_url') or 'unknown URL'}): {source[field]}"
-        text += "\nEligibility / submission requirements / additional deadlines: not recorded; cannot infer."
-        text += "\nParticipation action: " + (item.get("online_url") or "unknown; a source link alone does not establish a registration or submission action")
+        effective = item.get("event_type") == "effective_date"
+        if not effective:
+            text += "\nEligibility / submission requirements / additional deadlines: not recorded; cannot infer."
+            text += "\nParticipation action: " + (item.get("online_url") or "unknown; a source link alone does not establish a registration or submission action")
         text += "\nFirst added: " + (chronology.get("first_ingested_at") or "unknown")
         text += "\nMaterial update: " + (chronology.get("substantive_updated_at") or "unknown")
+        if effective:
+            return text
         knowledge_query = self.question if KNOWLEDGE_CHANGE.search(self.question) or re.search(r"\b(last|past)\s+\d+\s+(days?|weeks?)\b|\brecent\b|\bnew(?:ly)?\s+(opportunit\w*|meetings?|conferences?|events?)\b", self.question, re.I) else ""
         start, end = window(knowledge_query, self.now)
         times = [timestamp(chronology.get(key)) for key in ("first_ingested_at", "substantive_updated_at")]
@@ -847,10 +881,14 @@ class EvidenceTurn:
                     scope["name"] = list(dict.fromkeys(item["name"] for item in named))
                 wanted = [kind for kind, pattern in (("registration", r"\bregistration\b"),
                     ("consultation", r"\bconsultation\w*\b"), ("expert_review", r"\bexpert.review\w*\b"),
-                    ("conference", r"\bconferences?\b")) if re.search(pattern, query, re.I)]
+                    ("conference", r"\bconferences?\b"), ("effective_date", EFFECTIVE_DATES),
+                    ("submission", SUBMISSION_DEADLINES), ("nomination", NOMINATION_DEADLINES),
+                    ("planned_report_availability", PLANNED_REPORT_DATES)) if re.search(pattern, query, re.I)]
                 if wanted:
                     scope["type"] = wanted
-                    items = [item for item in items if any(kind in " ".join(str(observation.get(field) or "")
+                    items = [item for item in items if any(
+                        item.get("event_type" if kind in {"effective_date", "planned_report_availability"} else "deadline_type") == kind
+                        if kind in {"effective_date", "submission", "nomination", "planned_report_availability"} else kind in " ".join(str(observation.get(field) or "")
                         for observation in [item, *(item.get("pdf_observations") or [])]
                         for field in ("event_type", "deadline_type", "name")).casefold().replace("expert review", "expert_review") for kind in wanted)]
                 for field in ("organizer", "location"):
@@ -883,7 +921,8 @@ class EvidenceTurn:
                             self.notes.append(f"{field.capitalize()} filter coverage: {unknown} meetings have no approved {field} recorded; they are excluded.")
                 if not self.source_only:
                     from .wiki_agent import _tokens
-                    terms = set(_tokens(query)) - {"list", "summarize", "upcoming", "recent", "new", "newly", "added", "updated", "last", "past", "days", "weeks", "months", "dates", "date", "meetings", "meeting", "events", "event", "conference", "conferences", "consultation", "consultations", "submission", "deadlines", "deadline", "registration", "expert", "review", "reviews", "opportunities", "online", "virtual", "timezone", "time", "zone", "whose", "organized"}
+                    topic = re.sub(KEY_DATE_QUERIES, "", query, flags=re.I)
+                    terms = set(_tokens(topic)) - {"list", "summarize", "upcoming", "recent", "new", "newly", "added", "updated", "last", "past", "days", "weeks", "months", "dates", "date", "meetings", "meeting", "events", "event", "conference", "conferences", "consultation", "consultations", "submission", "deadlines", "deadline", "registration", "expert", "review", "reviews", "opportunities", "online", "virtual", "timezone", "time", "zone", "whose", "organized"}
                     terms -= set(_tokens(" ".join(str(value) for key in ("organizer", "location") for value in scope.get(key, []))))
                     terms -= set(_tokens(" ".join(timezones)))
                     terms = {term for term in terms if not term.isdigit()}
@@ -897,6 +936,12 @@ class EvidenceTurn:
                                 ranked.append((score, item))
                         items = [item for score, item in sorted(ranked, key=lambda row: -row[0])]
                 if upcoming:
+                    old_dates = [item for item in items if key_date_label(item) and item.get("date_precision") == "day"
+                        and (day := item.get("start_date") or item.get("deadline_date")) and day < today.isoformat()]
+                    if old_dates:
+                        expired_ids = {identity(item) for item in old_dates}
+                        items = [item for item in items if identity(item) not in expired_ids]
+                        self.notes.append(f"Excluded {len(old_dates)} key date(s) before today.")
                     ended = [item for item in items if (
                         (end_at := meeting_end(item)) and end_at.astimezone(timezone.utc) <= self.now.astimezone(timezone.utc)
                         or not end_at and item.get("end_date") and item["end_date"] < today.isoformat())]

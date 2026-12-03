@@ -56,7 +56,7 @@ const makeContext = (reportPayload, pdfListPayload = null) => {
     },
   });
   for (const name of ["escapeHtml", "safeSourceUrl", "safeReportSourceUrl", "reviewedCheckedSourceUrl", "reviewedSourceRoles", "registryElement", "registryArticleDateLabel", "registryOccurrenceDateSummary",
-    "showMobileDetail", "resetRegistryArticleDetail", "loadRegistryArticle", "appendRegistryPdfOccurrences",
+    "showMobileDetail", "resetRegistryArticleDetail", "loadRegistryArticle", "appendRegistryPdfOccurrences", "meetingKeyDateLabel", "meetingDerivedDeadline",
     "loadImportedRegistryReport", "beginEvidenceNavigation", "sourceNavigationTarget", "sourceNavigationAttributes",
     "sourceNavigationHref", "sourceNavigationFromHash", "openPdfObservationEvidence", "attachSourceCardClickHandler"]) {
     vm.runInContext(extract(name), context);

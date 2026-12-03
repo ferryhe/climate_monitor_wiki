@@ -268,11 +268,14 @@ def _event_date_literal(value):
 def _event_date_evidence(facts, evidence):
     expected = _event_expected_dates(facts)
     values = {field: set() for field in EVENT_DATE_FIELDS}
+    if facts.get("event_type") in {"effective_date", "planned_report_availability"}:
+        expected["event_type"] = facts["event_type"]
+        values["event_type"] = set()
     def add(field, value):
         if value not in {None, ""}:
             values[field].add(value)
-    metadata = {**{field: evidence[field] for field in EVENT_DATE_FIELDS if field in evidence}, **(evidence.get("date_metadata") or {})}
-    for field in EVENT_DATE_FIELDS:
+    metadata = {**{field: evidence[field] for field in values if field in evidence}, **(evidence.get("date_metadata") or {})}
+    for field in values:
         add(field, metadata.get(field))
     text = evidence.get("excerpt") or ""
     sections = re.split(r"(?m)^##\s+", text)
@@ -283,11 +286,23 @@ def _event_date_evidence(facts, evidence):
         name = facts.get("name") or ""
         if name and line.casefold().startswith(name.casefold()):
             line = line[len(name):].lstrip(" .:")
-        label = re.match(r"^(Date\(s\)|Start date|End date|Deadline|Date precision|Deadline type):\s*(.+)$", line, re.I)
+        label = re.match(r"^(Date\(s\)|Start date|End date|Deadline|Date precision|Deadline type|Effective date|"
+            r"(?:Derived )?Submission deadline|Expert nomination deadline|Planned report availability):\s*(.+)$", line, re.I)
         role = "interval"
         if label:
             role = {"date(s)": "interval", "start date": "start_date", "end date": "end_date", "deadline": "deadline_date",
-                "date precision": "date_precision", "deadline type": "deadline_type"}[label[1].casefold()]
+                "date precision": "date_precision", "deadline type": "deadline_type",
+                "effective date": "start_date", "submission deadline": "deadline_date",
+                "derived submission deadline": "deadline_date", "expert nomination deadline": "deadline_date",
+                "planned report availability": "deadline_date"}[label[1].casefold()]
+            if label[1].casefold() == "effective date" and "event_type" in values:
+                add("event_type", "effective_date")
+            if label[1].casefold() in {"submission deadline", "derived submission deadline"}:
+                add("deadline_type", "submission")
+            if label[1].casefold() == "expert nomination deadline":
+                add("deadline_type", "nomination")
+            if label[1].casefold() == "planned report availability" and "event_type" in values:
+                add("event_type", "planned_report_availability")
             line = label[2]
         else:
             deadline = re.match(r"^(registration|submission|application)\s+(?:closes?|ends?|deadline(?:\s+is)?)\s+(?:on\s+)?(.+)$", line, re.I)
@@ -664,7 +679,7 @@ def observe_local_display(connection):
     """Read stored DTOs directly; display_snapshot opens rw and is unsuitable here."""
     from .display import DisplayReader
     try:
-        display = DisplayReader(connection)
+        display = DisplayReader(connection, require_current=True)
         records = []
         for row in connection.execute("SELECT kind,identity,dto FROM display_details ORDER BY kind,identity"):
             records.append({"entity_kind": row[0], "entity_id": row[1], "payload": json.loads(row[2])})

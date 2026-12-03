@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from climate_monitor.taxonomy import load_article_taxonomy
-from climate_monitor.meeting_fields import MEETING_FIELDS
+from climate_monitor.meeting_fields import PDF_REPORT_CALENDAR_FIELDS
 
 import hashlib
 import json
@@ -83,11 +83,19 @@ from climate_registry.read_api import (
 )
 from climate_registry.pdf_pipeline import (
     enqueue_pdf_batch,
+    generation_activation_lock,
     list_pdf_batches,
     load_active_projection,
+    load_projection_manifest,
     read_pdf_batch,
     retry_pdf_batch,
     approved_projection_snapshot,
+)
+from climate_registry.prepared_publication import (
+    check_offline_active_binding,
+    has_offline_publication,
+    load_prepared_knowledge_pages,
+    read_publication_receipt,
 )
 from climate_registry.information_checks import merge_checked_observation, deduplicate_pdf_occurrences
 from climate_registry.publication import _public_dto, _pdf_dto, _calendar_dto, _merge_pdf_article_payloads
@@ -179,20 +187,23 @@ def _configured_pdf_queue() -> Path | None:
     )
     return Path(value).resolve() if value else None
 
-def _selected_pdf_projection() -> tuple[Path | None, dict[str, Any] | None]:
+def _selected_pdf_projection(*, validate_snapshot: bool = True) -> tuple[Path | None, dict[str, Any] | None]:
     configured = os.getenv("CLIMATE_REGISTRY_DB", "").strip()
-    if configured:
-        queue = _configured_pdf_queue()
-        if PDF_RUNTIME_WIKI_DIR is not None and queue is not None:
-            pointer = queue / "active.json"
-            try:
-                metadata = json.loads(pointer.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                metadata = None
-            if isinstance(metadata, dict) and metadata.get("public_registry_revision") is not None:
-                projection, metadata = load_active_projection(PDF_RUNTIME_WIKI_DIR, pointer)
+    queue = _configured_pdf_queue()
+    projection, metadata = None, None
+    invalid_pointer = None
+    if PDF_RUNTIME_WIKI_DIR is not None and queue is not None:
+        receipt = read_publication_receipt(queue)
+        try:
+            projection, metadata = load_active_projection(PDF_RUNTIME_WIKI_DIR, queue / "active.json")
+        except RuntimeError as exc:
+            invalid_pointer = exc
+        check_offline_active_binding(receipt, metadata)
+        if (metadata or {}).get("public_registry_revision") is not None:
+            if configured and validate_snapshot:
                 approved_projection_snapshot(PDF_RUNTIME_WIKI_DIR, metadata, database=configured)
-                return projection, metadata
+            return projection, metadata
+    if configured:
         try:
             with RegistryReader(configured, repository_root=ROOT, public=False).connect() as connection:
                 if connection.execute("PRAGMA user_version").fetchone()[0] >= 21:
@@ -202,10 +213,18 @@ def _selected_pdf_projection() -> tuple[Path | None, dict[str, Any] | None]:
             return None, None
     if PDF_RUNTIME_WIKI_DIR is None:
         return None, None
-    queue = _configured_pdf_queue()
     if queue is None:
         raise RuntimeError("PDF runtime Wiki requires the durable batch queue")
-    return load_active_projection(PDF_RUNTIME_WIKI_DIR, queue / "active.json")
+    if invalid_pointer is not None:
+        raise invalid_pointer
+    return projection, metadata
+
+
+def _selected_projection_for_reload():
+    try:
+        return _selected_pdf_projection(validate_snapshot=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="The active Wiki generation could not be validated.") from exc
 
 
 def _range_report_overlay(
@@ -320,11 +339,40 @@ class WikiStaticFiles(StaticFiles):
         return await super().get_response(path, scope)
 
 
-_startup_projection, _startup_metadata = _selected_pdf_projection()
-_startup_registry_snapshot = (approved_projection_snapshot(PDF_RUNTIME_WIKI_DIR, _startup_metadata,
-    database=os.getenv("CLIMATE_REGISTRY_DB", "").strip()) if PDF_RUNTIME_WIKI_DIR else None)
+def _knowledge_registry_inputs(projection, metadata, *, check_renderer=True):
+    if PDF_RUNTIME_WIKI_DIR is None:
+        return {}
+    receipt = {}
+    if metadata is not None:
+        queue = _configured_pdf_queue()
+        if queue is not None:
+            receipt = read_publication_receipt(queue)
+            check_offline_active_binding(receipt, metadata)
+    snapshot = approved_projection_snapshot(PDF_RUNTIME_WIKI_DIR, metadata,
+        database=os.getenv("CLIMATE_REGISTRY_DB", "").strip())
+    if snapshot is not None and has_offline_publication(receipt) and "kb_pages_sha256" not in metadata:
+        if load_projection_manifest(projection, metadata) is None:
+            raise RuntimeError("the native successor has no intake projection manifest")
+    prepared_pages = load_prepared_knowledge_pages(projection, metadata, snapshot, check_renderer=check_renderer)
+    inputs = {"approved_registry_snapshot": snapshot} if snapshot is not None else {}
+    if prepared_pages is not None:
+        inputs["prepared_wiki_snapshot"] = prepared_pages
+    return inputs
+
+
+def _is_confirmed_knowledge_generation(queue, metadata):
+    if "kb_pages_sha256" not in metadata:
+        return False
+    try:
+        _, active = load_active_projection(PDF_RUNTIME_WIKI_DIR, queue / "active.json")
+    except RuntimeError:
+        return False
+    return active == metadata
+
+
+_startup_projection, _startup_metadata = _selected_pdf_projection(validate_snapshot=False)
 responder = AgenticWikiResponder(WIKI_DIR, SOURCE_DIR, _startup_projection,
-    approved_registry_snapshot=_startup_registry_snapshot)
+    **_knowledge_registry_inputs(_startup_projection, _startup_metadata, check_renderer=False))
 RELOAD_TOKEN = os.getenv("RELOAD_TOKEN", "").strip()
 management_service: ManagementService | None = None
 ConsolePrincipal = Annotated[ConsoleUser, Depends(current_console_user)]
@@ -971,11 +1019,8 @@ def registry_pdf_report(document_sha256: str, page: str | None = None, page_size
             report = RegistryReader.paginate_pdf_report(report, parsed_page, parsed_size)
         calendars = [_calendar_dto(item) for item in report["calendar_items"]]
         if parsed_page is not None:
-            fields = set(MEETING_FIELDS) | {"kind", "relevance", "metadata_only", "verified_primary_display",
-                "verified_primary_reference", "checked_source_url", "original_source_url", "page", "source_filename",
-                "source_document_sha256", "occurrence_id", "event_id", "canonical_pdf_event_id",
-                "verification_status", "access_status", "collection_status", "owner_agent_verification", "publisher"}
-            calendars = [{key: value for key, value in item.items() if key in fields} for item in calendars]
+            calendars = [{key: value for key, value in item.items() if key in PDF_REPORT_CALENDAR_FIELDS}
+                for item in calendars]
         return {**report, **({"email_sent_date": email_date} if email_date else {}),
             "articles": [_pdf_dto(item) for item in report["articles"]],
             "calendar_items": calendars}
@@ -1201,16 +1246,16 @@ def registry_pdf_articles(
 
 
 @app.get("/api/registry/pdf-intake/articles/{article_id}")
-def registry_pdf_article(article_id: str) -> dict:
+def registry_pdf_article(article_id: str, occurrence_id: str = "") -> dict:
     def query_pdf():
         validate_article_id(article_id)
-        with display_snapshot(_registry_reader()) as stored:
+        public_reader = _registry_reader()
+        with display_snapshot(public_reader) as stored:
             if stored is not None:
-                return stored.article(article_id, pdf=True)
+                return stored.article(article_id, pdf=True), public_reader
         reader, article_ids, _ = _pdf_registry_view()
         if article_ids is None:
-            return _merge_pdf_article_payloads(reader.pdf_article(article_id), None)
-        public_reader = _registry_reader()
+            return _merge_pdf_article_payloads(reader.pdf_article(article_id), None), reader
         try:
             public = public_reader.pdf_article(article_id)
         except RegistryNotFoundError:
@@ -1230,8 +1275,21 @@ def registry_pdf_article(article_id: str) -> dict:
         payload = _merge_pdf_article_payloads(public, runtime)
         if payload is None:
             raise RegistryNotFoundError("article not found")
-        return payload
-    return _registry_query(lambda: _pdf_dto(query_pdf()))
+        source_reader = public_reader if public and public.get("record_reference") == payload.get("record_reference") else reader
+        return source_reader.pdf_article_appearances(payload), source_reader
+
+    def public_payload():
+        if occurrence_id:
+            validate_article_id(occurrence_id)
+        payload, source_reader = query_pdf()
+        if occurrence_id:
+            occurrences = [row for row in payload["occurrences"] if row["occurrence_id"] == occurrence_id]
+            if not occurrences:
+                raise RegistryNotFoundError("PDF observation not found")
+            payload = source_reader.scope_pdf_article(payload, occurrences)
+        return _pdf_dto(payload)
+
+    return _registry_query(public_payload)
 
 
 @app.get("/api/registry/pdf-intake/calendar")
@@ -1337,61 +1395,69 @@ def reload_wiki(
     with _RELOAD_LOCK:
         queue = _configured_pdf_queue()
         pending = queue / "pending.json" if queue is not None else None
+        same_confirmed_generation = False
         if generation_id is not None:
             if PDF_RUNTIME_WIKI_DIR is None or pending is None:
                 raise HTTPException(status_code=503, detail="PDF activation is not configured.")
             try:
-                metadata = json.loads(pending.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise HTTPException(status_code=409, detail="PDF activation is not pending.") from exc
-            if metadata.get("generation_id") != generation_id:
+                projection, metadata = load_active_projection(PDF_RUNTIME_WIKI_DIR, pending)
+            except RuntimeError as exc:
+                raise HTTPException(status_code=409, detail="PDF activation is invalid.") from exc
+            if metadata is None:
+                raise HTTPException(status_code=409, detail="PDF activation is not pending.")
+            if metadata["generation_id"] != generation_id:
                 raise HTTPException(status_code=409, detail="PDF activation generation does not match.")
-            projection, metadata = load_active_projection(PDF_RUNTIME_WIKI_DIR, pending)
+            same_confirmed_generation = _is_confirmed_knowledge_generation(queue, metadata)
         else:
-            projection, metadata = _selected_pdf_projection()
+            projection, metadata = _selected_projection_for_reload()
 
         if PDF_RUNTIME_WIKI_DIR is None:
             responder.kb.reload()
         else:
-            approved_snapshot = approved_projection_snapshot(PDF_RUNTIME_WIKI_DIR, metadata,
-                database=os.getenv("CLIMATE_REGISTRY_DB", "").strip())
-            replacement = (WikiKnowledgeBase(WIKI_DIR, SOURCE_DIR, projection,
-                approved_registry_snapshot=approved_snapshot) if approved_snapshot is not None
-                else WikiKnowledgeBase(WIKI_DIR, SOURCE_DIR, projection))
-            if generation_id is not None:
-                try:
-                    current_pending = json.loads(pending.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    raise HTTPException(status_code=409, detail="PDF activation was withdrawn.") from exc
-                if current_pending != metadata:
-                    raise HTTPException(status_code=409, detail="PDF activation was replaced.")
-                if approved_snapshot is not None:
-                    from climate_registry.publication import public_revision
-                    if public_revision(os.getenv("CLIMATE_REGISTRY_DB", "").strip()) != metadata["public_registry_revision"]:
-                        raise HTTPException(status_code=409, detail="Approved Registry revision changed during reload.")
-            elif _selected_pdf_projection()[1] != metadata:
-                raise HTTPException(status_code=409, detail="PDF active generation changed during reload.")
-            previous_kb = responder.kb
-            previous_directories = list(_wiki_static_files.all_directories)
-            responder.kb = replacement
-            _wiki_static_files.all_directories = (
-                [str(projection), str(WIKI_DIR)] if projection is not None else [str(WIKI_DIR)]
-            )
-            if generation_id is not None:
-                try:
-                    atomic_write_json(queue / "active.json", metadata)
-                except Exception:
+            try:
+                registry_inputs = _knowledge_registry_inputs(projection, metadata,
+                    check_renderer=generation_id is not None and not same_confirmed_generation)
+            except (OSError, RuntimeError, ValueError, RegistryContractError, RegistryUnavailableError) as exc:
+                raise HTTPException(status_code=409, detail="The generation's approved Wiki could not be loaded.") from exc
+            replacement = WikiKnowledgeBase(WIKI_DIR, SOURCE_DIR, projection, **registry_inputs)
+            commit_lock = generation_activation_lock(queue) if generation_id is not None else nullcontext()
+            with commit_lock:
+                if generation_id is not None:
                     try:
-                        _, committed = load_active_projection(
-                            PDF_RUNTIME_WIKI_DIR, queue / "active.json"
-                        )
-                    except RuntimeError:
-                        committed = None
-                    if committed != metadata:
-                        responder.kb = previous_kb
-                        _wiki_static_files.all_directories = previous_directories
-                    raise
-                pending.unlink(missing_ok=True)
+                        current_pending = json.loads(pending.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError) as exc:
+                        raise HTTPException(status_code=409, detail="PDF activation was withdrawn.") from exc
+                    if current_pending != metadata:
+                        raise HTTPException(status_code=409, detail="PDF activation was replaced.")
+                    if same_confirmed_generation and not _is_confirmed_knowledge_generation(queue, metadata):
+                        raise HTTPException(status_code=409, detail="PDF confirmed generation changed during reload.")
+                    if registry_inputs.get("approved_registry_snapshot") is not None:
+                        from climate_registry.publication import public_revision
+                        if public_revision(os.getenv("CLIMATE_REGISTRY_DB", "").strip()) != metadata["public_registry_revision"]:
+                            raise HTTPException(status_code=409, detail="Approved Registry revision changed during reload.")
+                elif _selected_projection_for_reload()[1] != metadata:
+                    raise HTTPException(status_code=409, detail="PDF active generation changed during reload.")
+                previous_kb = responder.kb
+                previous_directories = list(_wiki_static_files.all_directories)
+                responder.kb = replacement
+                _wiki_static_files.all_directories = (
+                    [str(projection), str(WIKI_DIR)] if projection is not None else [str(WIKI_DIR)]
+                )
+                if generation_id is not None:
+                    try:
+                        atomic_write_json(queue / "active.json", metadata)
+                    except Exception:
+                        try:
+                            _, committed = load_active_projection(
+                                PDF_RUNTIME_WIKI_DIR, queue / "active.json"
+                            )
+                        except RuntimeError:
+                            committed = None
+                        if committed != metadata:
+                            responder.kb = previous_kb
+                            _wiki_static_files.all_directories = previous_directories
+                        raise
+                    pending.unlink(missing_ok=True)
         payload = _public_config()
         payload["pdf_projection"] = metadata
         _warm_registry_list_cache()

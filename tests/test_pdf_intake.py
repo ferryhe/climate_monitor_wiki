@@ -251,6 +251,54 @@ def test_borderless_calendar_reimport_is_append_only_and_idempotent(tmp_path, mo
     assert len(after) == 3 and after == before
 
 
+@pytest.mark.skipif(__import__("os").name == "nt", reason="PDF Registry writers require POSIX transaction locks")
+def test_pdf_intake_checks_expected_database_inside_its_native_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from climate_registry import pdf_intake
+    from climate_registry.errors import RegistryLockError
+    from climate_registry.publication import public_revision, set_visibility
+    from test_registry_publication import _database
+    from test_verified_publication import _approve_all
+
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    database = _database(tmp_path, version=27)
+    _approve_all(database)
+    path = tmp_path / "pending-calendar.pdf"
+    _report_pdf(path)
+    bundle = import_pdf_reports([path])
+    original_revision = public_revision(database)
+    expected_sha = hashlib.sha256(database.read_bytes()).hexdigest()
+    acquire_lock = pdf_intake._exclusive_database_lock
+    changed_by_writer = []
+
+    @contextmanager
+    def acquire_after_native_write(target):
+        set_visibility(target, "article", "a", False)
+        changed_by_writer.append(target.read_bytes())
+        with acquire_lock(target):
+            yield
+
+    with monkeypatch.context() as before_lock:
+        before_lock.setattr(pdf_intake, "_exclusive_database_lock", acquire_after_native_write)
+        with pytest.raises(RegistryLockError, match="expected SHA-256"):
+            pdf_intake.persist_pdf_intake(database, tmp_path / "stale-backups", bundle, expected_database_sha256=expected_sha)
+    assert database.read_bytes() == changed_by_writer[0]
+    assert public_revision(database) != original_revision
+    assert not (tmp_path / "stale-backups").exists() and not list(database.parent.glob("*.candidate"))
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT count(*) FROM pdf_intake_calendar_items").fetchone() == (0,)
+
+    current_sha = hashlib.sha256(changed_by_writer[0]).hexdigest()
+    receipt = pdf_intake.persist_pdf_intake(database, tmp_path / "backups", bundle, expected_database_sha256=current_sha)
+    assert receipt["added"] == {"documents": 1, "article_occurrences": 0, "calendar_items": 1}
+    applied = database.read_bytes()
+    assert receipt["committed_database_sha256"] == hashlib.sha256(applied).hexdigest()
+    with pytest.raises(RegistryLockError, match="expected SHA-256"):
+        pdf_intake.persist_pdf_intake(database, tmp_path / "retry-backups", bundle, expected_database_sha256=current_sha)
+    assert database.read_bytes() == applied and not (tmp_path / "retry-backups").exists()
+
+
 def _report_pdf_with_two_articles(path):
     output = BytesIO()
     canvas = Canvas(output, pagesize=letter)

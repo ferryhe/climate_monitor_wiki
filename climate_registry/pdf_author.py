@@ -364,6 +364,22 @@ def _coverage_request(bundle, binding):
     return {**value, "request_sha256": digest(value), "prompt": binding["prompt_text"]}
 
 
+def _bind_coverage(bundle, coverage):
+    from climate_monitor.pdf_intake import PDF_COVERAGE_V2, PDF_INTAKE_V1, PDF_INTAKE_V2, _read_pdf
+
+    if bundle["schema_version"] == PDF_INTAKE_V1 and coverage[0]["schema_version"] == PDF_COVERAGE_V2:
+        # The immutable upload keeps its v1 digest; only replay evidence from the same original bytes.
+        document = bundle["documents"][0]
+        source = document["source"]
+        raw = base64.b64decode(source["original_pdf_base64"], validate=True)
+        calendar = _read_pdf(Path(source["filename"]), raw_pdf=raw, calendar_continuations=True)["calendar_items"]
+        bundle.update(schema_version=PDF_INTAKE_V2, calendar_items=calendar)
+        document["calendar_items"] = calendar
+        for article in bundle["articles"]:
+            article["type_safe_classification"] = None
+    bundle["source_coverage"] = deepcopy(coverage)
+
+
 def coverage_bundle(queue, binding, output):
     """Only the established coverage contract may append to the original bundle."""
     from climate_monitor.pdf_intake import reconcile_source_coverage
@@ -389,7 +405,7 @@ def coverage_bundle(queue, binding, output):
     actor = receipt["actor"]
     agent = "hermes:" + actor["provider"] + "/" + actor["model"] + "/session:" + receipt["session_id"]
     if "coverage_input" in binding:
-        bundle["source_coverage"] = deepcopy(binding["coverage_input"]["source_coverage"])
+        _bind_coverage(bundle, binding["coverage_input"]["source_coverage"])
     reconcile_source_coverage(bundle, [{**decision, "agent": agent} for decision in output["decisions"]])
     validate_source_coverage(bundle)
     return bundle
@@ -397,6 +413,7 @@ def coverage_bundle(queue, binding, output):
 
 def _sources(database, bundle):
     """Read actual records; an imported flag alone is insufficient."""
+    from climate_monitor.pdf_intake import PDF_COVERAGE_V2, PDF_INTAKE_V1
     from .information_checks import information_targets
     from .publication import canonical_entity
     from .content_enrichment import prepare, _pdf_handoff
@@ -408,6 +425,12 @@ def _sources(database, bundle):
         row = connection.execute("SELECT original_pdf FROM pdf_intake_documents WHERE document_sha256=?", (sha,)).fetchone()
         if not row or not row[0] or hashlib.sha256(row[0]).hexdigest() != sha:
             raise ValueError("registry_original_pdf_not_persisted")
+        if bundle["schema_version"] == PDF_INTAKE_V1:
+            recovered = connection.execute("""SELECT occurrence_bindings_json FROM pdf_source_coverage
+                WHERE document_sha256=? AND json_extract(coverage_json,'$.schema_version')=?
+                ORDER BY rowid DESC LIMIT 1""", (sha, PDF_COVERAGE_V2)).fetchone()
+            if recovered:
+                ids.update(json.loads(recovered[0]).values())
         for kind in ("articles", "meetings"):
             for target in information_targets(connection, kind):
                 if target["occurrence_id"] not in ids or target["source_binding"].get("source_document_sha256") != sha:
@@ -440,7 +463,7 @@ def _coverage_input(base):
     evidence = RegistryReader(Path(base["registry_database"]), public=False,
         repository_root=Path(__file__).resolve().parents[1]).pdf_source_coverage(base["document_sha256"])
     coverage = [evidence["current"]] if evidence["current"] else bundle["source_coverage"]
-    bundle["source_coverage"] = deepcopy(coverage)
+    _bind_coverage(bundle, coverage)
     validate_source_coverage(bundle)
     return {"source_coverage": coverage, "coverage_ids": [row["coverage_id"] for row in evidence["history"]],
         "read_at": now_stamp(), "requires_downstream_recheck": True}

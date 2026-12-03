@@ -266,7 +266,7 @@ def test_frozen_legacy_updated_overlay_remains_readable_but_cannot_be_newly_appr
     assert inventory["records"][0]["candidate_sha256"] == sha and not inventory["write_performed"]
 
 
-def _stage_complete_bundle(database, *, source_dates=True, date_field="updated_date"):
+def _stage_complete_bundle(database, *, source_dates=True, date_field="updated_date", literal=None):
     packet = _bundle_snapshot()
     bundle = packet["derived_display"]["content_update"]
     if date_field == "revision_date":
@@ -278,6 +278,11 @@ def _stage_complete_bundle(database, *, source_dates=True, date_field="updated_d
         bundle["date_evidence"][date_field] = proof
     if not source_dates:
         bundle["date_evidence"] = {}
+    if literal is not None:
+        current = packet["tables"]["article_content_versions"][1]
+        current["markdown_content"] = current["markdown_content"].replace("16 October 2026", literal)
+        bundle["body_sha256"] = hashlib.sha256(current["markdown_content"].encode()).hexdigest()
+        bundle["date_evidence"][date_field].update(text=literal, value="2027-05-19")
     with sqlite3.connect(database) as db:
         for row in packet["tables"]["article_content_versions"]:
             body_hash = hashlib.sha256(row["markdown_content"].encode()).hexdigest()
@@ -291,6 +296,35 @@ def _stage_complete_bundle(database, *, source_dates=True, date_field="updated_d
         snapshot["derived_display"] = packet["derived_display"]
         sha = stage_snapshot(db, snapshot)
     return sha, bundle
+
+
+@pytest.mark.parametrize("literal", ["19–32 May 2027", "May 19th to 32 2027", "May 19st, 2027"])
+def test_new_content_update_rejects_invalid_source_date_interval(tmp_path, literal):
+    database = _seed(tmp_path)
+    before = _reader(database, tmp_path).article("good")
+    with pytest.raises(ValueError, match="date"):
+        _stage_complete_bundle(database, literal=literal)
+    assert _reader(database, tmp_path).article("good")["published_candidate_sha256"] == before["published_candidate_sha256"]
+
+
+def test_legacy_content_update_invalid_interval_remains_visible(tmp_path, monkeypatch):
+    import climate_registry.article_dates as dates
+    database = _seed(tmp_path)
+    original = dates.validate_content_update
+    def legacy(*args, **kwargs):
+        kwargs["strict_ranges"] = False
+        return original(*args, **kwargs)
+    with monkeypatch.context() as old:
+        old.setattr(dates, "validate_content_update", legacy)
+        candidate, bundle = _stage_complete_bundle(database, literal="19–32 May 2027")
+    with sqlite3.connect(database) as db, pytest.raises(ValueError, match="date interval"):
+        _approve(db, candidate, {"basis": "legacy fixture"}, status="accepted_legacy")
+    with monkeypatch.context() as old:
+        old.setattr(dates, "validate_content_update", legacy)
+        with sqlite3.connect(database) as db:
+            _approve(db, candidate, {"basis": "legacy fixture"}, status="accepted_legacy")
+    item = _reader(database, tmp_path).article("good")
+    assert item["content_update"] == bundle and item["content_date"] == "2027-05-19"
 
 
 def test_complete_package_coherent_across_direct_materialized_static_wiki_chat_and_pending(tmp_path):

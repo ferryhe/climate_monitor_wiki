@@ -83,6 +83,17 @@ def source_revision(kind: str, item: dict[str, Any]) -> str:
     return _sha(source_fields(kind, item))
 
 
+def pdf_source_binding(row, kind, identity, payload):
+    source = json.loads(row[payload])
+    binding = {key: row[key] for key in ("occurrence_id", identity, "source_document_sha256", "page", "content_sha256")}
+    binding["source_payload_sha256"] = _sha(source)
+    if kind == "articles":
+        binding["raw_url"] = row["raw_url"]
+    elif "calendar_action" in source:
+        binding["calendar_action"] = source["calendar_action"]
+    return binding
+
+
 @contextmanager
 def _writer(database: Path) -> Iterator[sqlite3.Connection]:
     with _exclusive_database_lock(database):
@@ -144,9 +155,7 @@ def information_targets(connection, kind: str) -> list[dict[str, Any]]:
         if kind == "articles":
             item["raw_url"] = item.get("raw_url") or row["raw_url"]
         add(item, "pdf_article" if kind == "articles" else "pdf_meeting", row[identity],
-            {key:row[key] for key in ("occurrence_id",identity,"source_document_sha256","page","content_sha256")}
-            | {"source_payload_sha256":_sha(json.loads(row[payload]))}
-            | ({"raw_url":row["raw_url"]} if kind=="articles" else {}))
+            pdf_source_binding(row, kind, identity, payload))
     if connection.execute("PRAGMA user_version").fetchone()[0] >= 21:
         if kind == "articles":
             for article in rows("SELECT * FROM articles"):
@@ -436,24 +445,70 @@ def merge_checked_observation(first: dict[str, Any], second: dict[str, Any]) -> 
     return merged
 
 
-def deduplicate_pdf_occurrences(
-    items: list[dict[str, Any]], *, preserve_first_identity: bool = False
-) -> list[dict[str, Any]]:
-    """Keep one display observation per exact PDF passage, retaining its checks."""
-    from climate_monitor.dedupe import canonical_url
-    merged = {}
-    for item in items:
-        sha = item.get("source_document_sha256")
-        key = (sha, item.get("page"), canonical_url(item.get("raw_url") or ""),
-            " ".join((item.get("summary") or "").split())) if sha else item["occurrence_id"]
-        if key in merged:
-            identity = merged[key]["occurrence_id"]
-            merged[key] = merge_checked_observation(merged[key], item)
-            if preserve_first_identity:
-                merged[key]["occurrence_id"] = identity
+def _approved_pdf_date_rank(item):
+    from .article_dates import _pdf_date_binding_matches
+    from .owner_dates import REVIEWED_COLLECTION
+    from .acquisition_review import timestamp
+
+    fields = (("publication_date", 3), ("updated_date", 2), ("revision_date", 2), (REVIEWED_COLLECTION, 1))
+    ranks = []
+    for field, priority in fields:
+        # The PDF extractor stores literal date text without a reviewed source binding.
+        proof = item.get(field + "_evidence")
+        if (not item.get(field) or not isinstance(proof, dict)
+                or not _pdf_date_binding_matches(proof.get("source_binding"), item)):
+            continue
+        if field == REVIEWED_COLLECTION:
+            if proof.get("review_id"):
+                ranks.append((priority, timestamp(item[field]), item[field], item["occurrence_id"]))
         else:
-            merged[key] = item
-    return list(merged.values())
+            review = item.get(field + "_verification") or {}
+            if review.get("review_id") and proof.get("record_id") == review["review_id"]:
+                ranks.append((priority, timestamp(review["checked_at"]), item[field], item["occurrence_id"]))
+    return max(ranks, default=None)
+
+
+def pdf_occurrence_passage_key(item):
+    from climate_monitor.dedupe import canonical_url
+    sha = item.get("source_document_sha256")
+    if not sha:
+        return item["occurrence_id"]
+    return (sha, item.get("page"), canonical_url(item.get("raw_url") or ""),
+        " ".join((item.get("summary") or "").split()))
+
+
+def approved_pdf_date_representative(items):
+    dated = [(rank, item) for item in items if (rank := _approved_pdf_date_rank(item)) is not None]
+    return max(dated, key=lambda entry: entry[0])[1] if dated else None
+
+
+def deduplicate_pdf_occurrences(
+    items: list[dict[str, Any]], *, preserve_first_identity: bool = False, preserve_page_identity: bool = False,
+) -> list[dict[str, Any]]:
+    """Keep one display observation per exact PDF passage."""
+    passages = {}
+    for item in items:
+        passages.setdefault(pdf_occurrence_passage_key(item), []).append(item)
+
+    observations = []
+    for copies in passages.values():
+        first, *remaining = copies
+        if not remaining:
+            observations.append(first)
+            continue
+        if winner := approved_pdf_date_representative(copies):
+            # Keep the approved observation together, including its original ID and checks.
+            if preserve_page_identity and winner["occurrence_id"] != first["occurrence_id"]:
+                winner = {**winner, "display_occurrence_id": first["occurrence_id"]}
+            observations.append(winner)
+            continue
+        merged = first
+        for copy in remaining:
+            merged = merge_checked_observation(merged, copy)
+        if preserve_first_identity or preserve_page_identity:
+            merged["occurrence_id"] = first["occurrence_id"]
+        observations.append(merged)
+    return observations
 
 
 def latest_checks(connection: sqlite3.Connection, kind: str, item: dict[str, Any]) -> dict[str, Any]:

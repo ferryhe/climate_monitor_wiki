@@ -7,8 +7,8 @@ import re
 from copy import deepcopy
 
 from .acquisition_review import digest
-from climate_monitor.meeting_fields import MEETING_FIELDS
-from .information_checks import _sha, _check_state, attempt_identity, source_fields, source_revision, verified_packet_from_attempt
+from climate_monitor.meeting_fields import MEETING_FIELDS, key_date_label
+from .information_checks import _check_state, attempt_identity, pdf_source_binding, source_fields, source_revision, verified_packet_from_attempt
 
 PUBLICATION_POLICY = "verified-primary-original-adoption.v1"
 
@@ -56,10 +56,7 @@ def frozen_targets(snapshot):
             item = dict(json.loads(row[payload]), occurrence_id=row["occurrence_id"], source_document_sha256=row["source_document_sha256"])
             if kind == "articles":
                 item["raw_url"] = item.get("raw_url") or row["raw_url"]
-            binding = {k: row[k] for k in ("occurrence_id", identity, "source_document_sha256", "page", "content_sha256")}
-            binding["source_payload_sha256"] = _sha(json.loads(row[payload]))
-            if kind == "articles":
-                binding["raw_url"] = row["raw_url"]
+            binding = pdf_source_binding(row, kind, identity, payload)
             for url in dict.fromkeys((item.get("source_urls") if kind == "meetings" else [item.get("raw_url")]) or [""]):
                 targets.append({"check_kind": kind, "occurrence_id": row["occurrence_id"], "source_url": url or "",
                     "source_revision_sha256": source_revision(kind, item), "fields": source_fields(kind, item),
@@ -274,6 +271,9 @@ def evaluate_snapshot(snapshot, *, reviews=(), packet_cache=None, candidate_bind
                 packet = verified_packet_from_attempt(row, packet_cache=packet_cache, candidate_binding=candidate_binding)
                 if any(packet.get(k) != row[k] for k in ("checked_at", "access_status", "verification_status")):
                     reason = "invalid_check_packet"
+                elif (target["source_binding"].get("calendar_action")
+                        and packet.get("schema_version") not in {"owner-agent-information-check.v1", "owner-agent-information-check.v2"}):
+                    reason = "calendar_action_owner_review_required"
                 elif packet.get("schema_version") == "manual-website-verification.v1":
                     reason, manual = _manual_public_facts(snapshot, target, row, packet, reviews)
                 elif packet.get("schema_version") in {"owner-agent-information-check.v1", "owner-agent-information-check.v2"}:
@@ -528,6 +528,8 @@ def public_snapshot_view(snapshot, verdict, canonical=None, primary_display=None
                     if checked_url != owner["source_url"]:
                         public["original_source_url"] = owner["source_url"]
                     public = {**{key: None for key in MEETING_FIELDS}, **public, "source_urls": [checked_url]}
+                    if key_date_label(public):
+                        public["kind"] = public["event_type"]
                     public["summary"] = ""
                     row.update(name=public["name"], raw_date=public.get("raw_date") or "", start_date=public.get("start_date"),
                         end_date=public.get("end_date"), date_precision=public["date_precision"], summary="", type_safe_classification_json=None)

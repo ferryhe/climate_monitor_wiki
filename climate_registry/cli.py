@@ -161,7 +161,7 @@ def _parser() -> argparse.ArgumentParser:
                 help="Plan an explicitly versioned v2 article metadata scope")
             owner.add_argument("--publication-date-only", action="store_true",
                 help="Inherit approved article facts and independently review only a source publication date")
-            owner.add_argument("--date-field", action="append", choices=["publication_date", "updated_date", "revision_date"], default=[],
+            owner.add_argument("--date-field", action="append", choices=["publication_date", "updated_date", "revision_date", "reviewed_collection_at"], default=[],
                 help="Inherit approved article facts and selectively review one date field; repeat for multiple fields")
             owner.add_argument("--activity-dates-only", action="store_true",
                 help="Inherit approved article facts and independently review source-backed activity dates")

@@ -11,8 +11,9 @@ import json
 import re
 import sqlite3
 from contextlib import closing, contextmanager
+from datetime import date, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from climate_delivery.io import transaction_lock
 from climate_monitor.meeting_fields import MEETING_FIELDS
@@ -93,7 +94,9 @@ def plan_owner_check(database, kind, identity, *, identity_correction=False, ide
         if date_fields:
             if with_editorial_metadata:
                 raise ValueError("selected date fields cannot include editorial metadata")
-            from .owner_dates import date_plan
+            from .owner_dates import REVIEWED_COLLECTION, date_plan
+            if human_date_override and REVIEWED_COLLECTION in date_fields:
+                raise ValueError("reviewed collection requires independent source review")
             result = date_plan(connection, plan, fields=date_fields)
             if human_date_override:
                 result["manual_authorization"] = {"instruction": "", "authorized_by": "", "scope": "record"}
@@ -146,9 +149,60 @@ def _validate_editorial_metadata(value, *, taxonomy_identity, public_fields, cap
     return value
 
 
-def _dates(text):
+def _dates(text, *, strict=False):
     from climate_monitor.pdf_intake import _parse_calendar_date
     value = re.sub(r"\s+to\s+", "-", text.strip(), flags=re.I)
+    if strict:
+        for match in re.finditer(r"\b(\d{1,2})(st|nd|rd|th)\b", value, flags=re.I):
+            number = int(match[1])
+            expected = "th" if 11 <= number % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+            if match[2].lower() != expected:
+                raise ValueError("invalid owner date ordinal")
+        value = re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", value, flags=re.I)
+    dotted = re.fullmatch(r"(\d{2})\.(\d{2})\.(20\d{2})\s*[-–—]\s*(\d{2})\.(\d{2})\.(20\d{2})", value)
+    if dotted:
+        from datetime import date
+        day1, month1, year1, day2, month2, year2 = map(int, dotted.groups())
+        if max(day1, day2) <= 12:
+            raise ValueError("ambiguous dotted owner date interval")
+        try:
+            start, end = date(year1, month1, day1), date(year2, month2, day2)
+        except ValueError as exc:
+            raise ValueError("invalid owner date interval") from exc
+        if start > end:
+            raise ValueError("invalid or reversed owner date interval")
+        return {"start_date": start.isoformat(), "end_date": end.isoformat(), "date_precision": "day"}
+    weekday_range = re.fullmatch(
+        r"(\d{1,2})\s+([A-Za-z]+),?\s*[-–—]\s*(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),\s*(\d{1,2})\s+([A-Za-z]+)\s+(20\d{2})",
+        value, re.I,
+    )
+    ordinal_range = re.fullmatch(
+        r"([A-Za-z]+)\s+(\d{1,2})(st|nd|rd|th)\s*[-–—]\s*(\d{1,2})(st|nd|rd|th)\s+(20\d{2})",
+        value, re.I,
+    )
+    if weekday_range or ordinal_range:
+        from datetime import date
+        if weekday_range:
+            day1, month1, weekday, day2, month2, year = weekday_range.groups()
+            start = _parse_calendar_date(f"{day1} {month1} {year}")["start_date"]
+            end = _parse_calendar_date(f"{day2} {month2} {year}")["start_date"]
+            if (not start or not end or start[:7] != end[:7]
+                    or ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[date.fromisoformat(end).weekday()] != weekday.lower()):
+                raise ValueError("invalid owner date interval or weekday")
+        else:
+            month, day1, suffix1, day2, suffix2, year = ordinal_range.groups()
+            for day, suffix in ((day1, suffix1), (day2, suffix2)):
+                number = int(day)
+                expected = "th" if 11 <= number % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+                if suffix.lower() != expected:
+                    raise ValueError("invalid owner date ordinal")
+            start = _parse_calendar_date(f"{day1} {month} {year}")["start_date"]
+            end = _parse_calendar_date(f"{day2} {month} {year}")["start_date"]
+            if not start or not end:
+                raise ValueError("invalid owner date interval")
+        if start > end:
+            raise ValueError("invalid or reversed owner date interval")
+        return {"start_date": start, "end_date": end, "date_precision": "day"}
     iso_month = re.fullmatch(r"(\d{4})-(\d{2})", value)
     if iso_month:
         from datetime import date
@@ -183,10 +237,506 @@ def _dates(text):
         from datetime import date
         date.fromisoformat(value)
         return {"start_date": value, "end_date": None, "date_precision": "day"}
-    return _parse_calendar_date(value)
+    parsed = _parse_calendar_date(value)
+    if (strict and ((parsed["end_date"] and parsed["start_date"] > parsed["end_date"])
+            or (parsed["date_precision"] == "day" and not parsed["end_date"]
+                and re.search(r"\d\s*[-–—]\s*\d", value)))):
+        raise ValueError("invalid or reversed owner date interval")
+    return parsed
 
 
-def validate_observation(target, entry, *, publication_date_only=False, date_fields_only=False, activity_dates_only=False, strict_date_types=False):
+_PDF_CUTOFF = r"\b(?:by|until|no later than|on or before)\b"
+_PDF_SUBMISSION_PORTAL = r"(?:via|through|using) (?:the )?submission portal\d*(?: on a rolling basis)?"
+_PDF_POST_PORTAL_OBJECT = r"\b(?:information|(?:further )?submissions|views) on\b"
+_PDF_SUBMISSION_ACTION = (
+    r"\b(?:submission deadline\s*:\s*|submissions?\s+(?:are due|must be received)\s+" + _PDF_CUTOFF
+    + r"|submit\b(?P<object>(?:(?!\bsubmit\b)[^.!?;])*?)\s+" + _PDF_CUTOFF + r")"
+)
+_PDF_EFFECTIVE_ACTION = (
+    r"\b(?:(?:is|are|becomes?|will be|shall be|officially)\s+effective"
+    r"|(?:takes?|will take)\s+effect|(?:enters?|will enter)\s+into force)"
+    r"(?:\s+(?:on|from|as of)|\s+for annual reporting periods beginning on or after)?"
+)
+_PDF_PREREQUISITE = (
+    r"\b(?:if|unless|provided that|subject to|pending|awaiting|depends on|"
+    r"(?:conditional|contingent) (?:on|upon))\b"
+)
+_PDF_DATE_CONTINUATION = (
+    r"\s*[,.;]?\s*(?:"
+    r"(?:this|that|the foregoing)\s+(?:effective\s+date|date|deadline|appointment|designation)\b|"
+    r"the\s+(?:effective date|deadline|appointment)\s+(?:is|applies|depends|remains)\b|"
+    r"only\b|except\b|excluding\b|with\b|for entities\b|for annual\b|" + _PDF_PREREQUISITE + r")"
+)
+_PDF_DATE_SUBJECT = r"(?:effective date|date|(?:submission )?deadline)"
+_PDF_DATE_CHANGE = r"(?:moved|postponed|rescheduled|changed|extended|revised|deferred)"
+_PDF_DAY_LITERAL = r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}[\s-]+[A-Za-z]+[\s-]+\d{4}|[A-Za-z]+\s+\d{1,2},?\s+\d{4})"
+_PDF_DATE_NEGATION = r"\b(?:not|never|neither|cannot|no(?!\s+later\s+than\b))\b|n['’]t\b"
+_PDF_DATE_UNCERTAIN = r"\b(?:draft|proposed|expected|tentative|may|might|could|would)\b"
+_PDF_DATE_CORRECTION = re.compile(
+    rf"(?:the (?P<subject>{_PDF_DATE_SUBJECT})(?: for (?P<matter>.+?))? "
+    rf"(?:(?:was|has been|is) {_PDF_DATE_CHANGE} (?P<link>to|until|from)|is now)|"
+    rf"(?:(?:the [\w ’'-]+?) )?(?:has (?:since )?)?{_PDF_DATE_CHANGE} the "
+    rf"(?P<active_subject>{_PDF_DATE_SUBJECT})(?: for (?P<active_matter>.+?))? (?P<active_link>to|until|from))\b",
+    re.I,
+)
+_PDF_SOURCE_SENTENCE = re.compile(r"\S.*?(?:[.!?;](?=\s|$)|$)", re.S)
+_PDF_SOURCE_SECTION_BREAK = re.compile(r"\n[ \t\r]*\n|\n[ \t]*(?=\d+[.)]\s|#{1,6}[ \t])")
+
+
+def _pdf_attached_qualification(after):
+    if re.match(_PDF_DATE_CONTINUATION, after, re.I):
+        return True
+    following = after.lstrip(" \t\r\n.!?;")
+    next_sentence = " ".join(re.split(r"[.!?;]|\n[ \t\r]*\n", following, maxsplit=1)[0].split())
+    return bool(
+        re.search(r"\b(?:only|eligible)\b.*\b(?:this|that) date\b", next_sentence, re.I)
+        or re.match(r"(?:all )?other entities\b", next_sentence, re.I)
+        or (re.match(r"(?:the )?hosting arrangement\b", next_sentence, re.I)
+            and re.search(_PDF_PREREQUISITE, next_sentence, re.I))
+    )
+
+
+def _pdf_source_statements(excerpt, capture, *, allow_attached=False):
+    """Locate complete literal statements and keep adjacent source context."""
+    for passage in re.finditer(re.escape(excerpt), capture):
+        before = capture[:passage.start()]
+        after = capture[passage.end():]
+        boundary = before.rstrip(" \t")
+        if boundary and boundary[-1] not in ".!?;\n":
+            continue
+        if not allow_attached and _pdf_attached_qualification(after):
+            continue
+        # A PDF decision may end a numbered paragraph with a semicolon.
+        next_paragraph = excerpt[-1] == ";" and re.match(r"\s*\d+\.\s", after)
+        if after.strip() and excerpt[-1] not in ".!?" and not next_paragraph and not re.match(r"\s*[.!?]", after):
+            continue
+        yield before, after
+
+
+def _pdf_effective_subject(lead, before, name):
+    if re.fullmatch(rf"(?:the\s+)?{name}", lead, re.I):
+        return True
+    # A definite reference can continue a nearby named amendment, but cannot
+    # cross a new section or a sentence on a different matter.
+    reference = r"(?:the|these) amendments\b"
+    if not re.fullmatch(reference, lead, re.I):
+        return False
+    paragraph = re.split(r"\n[ \t\r]*\n", before)[-1].strip()
+    for sentence in reversed(re.split(r"[.!?]\s+|\n", paragraph)):
+        sentence = sentence.strip().rstrip(".!?")
+        if re.fullmatch(name, sentence, re.I) or re.search(
+                rf"\b(?:issued|published|adopted|approved)\s+(?:the\s+)?{name}\b", sentence, re.I):
+            return True
+        if not re.match(reference, sentence, re.I):
+            break
+    return False
+
+
+def _pdf_submission_section(before, name):
+    section = re.split(r"\n[ \t\r]*\n", before)[-1].strip()
+    for line in reversed(section.splitlines()):
+        line = line.strip()
+        if re.fullmatch(name + r":?", line, re.I):
+            return True
+        if not line.endswith(".") or not re.search(name, line, re.I) or re.search(r"\bsubmit\b", line, re.I):
+            break
+    return False
+
+
+def _pdf_competing_submission(text, name, literal_date):
+    cutoff_date = _PDF_CUTOFF + r"\s+(?:\d{1,2}\s+[A-Za-z]+|[A-Za-z]+\s+\d{1,2}|\d{4}-\d{2}-\d{2})"
+    selected_date = re.escape(" ".join(literal_date.split()))
+    named_action = (rf"\bsubmit\s+(?:(?:the\s+|their\s+)?{name}\s+{cutoff_date}"
+        rf"|{_PDF_SUBMISSION_PORTAL}\s+{cutoff_date}[^,;]*?{_PDF_POST_PORTAL_OBJECT}[^,;]*?{name})")
+    for clause in re.split(r"[;.!?]\s+|\n[ \t\r]*\n", text):
+        clause = " ".join(clause.split())
+        action = re.search(named_action, clause, re.I)
+        if action and not re.search(_PDF_CUTOFF + rf"\s+{selected_date}\b", clause[action.start():], re.I):
+            return True
+    return False
+
+
+def _pdf_key_date_original(raw_date, literal_date, before, after, *, effective, matter):
+    name = r"(?<!\w)" + re.escape(matter) + r"(?!\w)"
+    action = _PDF_EFFECTIVE_ACTION if effective else _PDF_SUBMISSION_ACTION
+    negation = _PDF_DATE_NEGATION
+    if effective:
+        negation += "|" + _PDF_DATE_UNCERTAIN
+    range_end = (r"\s*,?\s*(?:(?:through|until|to|and ends on|and expires on)\s+|[–—-]\s*)"
+        r"(?:\d|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d)")
+    date_pattern = rf"(?<!\w){re.escape(literal_date)}(?!\w)"
+    invalid_lead = negation + "|" + _PDF_PREREQUISITE
+    if re.search(r"(?:" + invalid_lead + r")[^.!?;]*$", before, re.I):
+        return False
+    for date in re.finditer(date_pattern, raw_date):
+        lead = " ".join(raw_date[:date.start()].split())
+        match = re.search(action + r"\s*$", lead, re.I)
+        if match is None or re.search(invalid_lead, lead, re.I):
+            continue
+        tail = raw_date[date.end():] + after
+        if re.match(range_end, tail, re.I):
+            continue
+        subject = lead[:match.start()].rstrip()
+        if effective:
+            if not _pdf_effective_subject(subject, before, name):
+                continue
+        elif (submission_object := match.group("object")) is not None:
+            submission_object = re.sub(r"^\s*(?:the\s+|their\s+)?", "", submission_object, flags=re.I)
+            # Some decisions put the portal and cutoff before the object.
+            after_portal = re.fullmatch(_PDF_SUBMISSION_PORTAL, submission_object, re.I)
+            if after_portal:
+                source_object = re.split(r"[,;.!?]", raw_date[date.end():], maxsplit=1)[0]
+                submission_object = " ".join(source_object.split())
+            named_object = re.fullmatch(name, submission_object, re.I) or (
+                after_portal and re.match(_PDF_POST_PORTAL_OBJECT, submission_object, re.I)
+                and re.search(name, submission_object, re.I))
+            if named_object:
+                if _pdf_competing_submission(before, name, literal_date) or _pdf_competing_submission(
+                        after, name, literal_date):
+                    continue
+            elif after_portal or not submission_object or not re.search(
+                    rf"(?<!\w){re.escape(submission_object)}(?!\w)", matter, re.I) or not _pdf_submission_section(before, name):
+                continue
+        elif not re.fullmatch(name, subject, re.I) and not (not subject and _pdf_submission_section(before, name)):
+            continue
+        return True
+    return False
+
+
+def _pdf_correction_statement(sentence, *, effective, matter):
+    # PDF extraction may put an unpunctuated matter heading over the notice.
+    heading, newline, body = sentence.partition("\n")
+    if newline and heading.strip().casefold() == matter.casefold():
+        sentence = body
+    wording = " ".join(sentence.split())
+    match = _PDF_DATE_CORRECTION.match(wording)
+    if not match or re.search(_PDF_DATE_NEGATION + "|" + _PDF_DATE_UNCERTAIN, match.group(), re.I):
+        return None
+    subjects = {"date", "effective date"} if effective else {"date", "deadline", "submission deadline"}
+    named_matter = match["matter"] or match["active_matter"]
+    if (match["subject"] or match["active_subject"]).casefold() not in subjects or (
+            named_matter and named_matter.casefold() != matter.casefold()):
+        return None
+    link = (match["link"] or match["active_link"] or "").casefold()
+    from_date = rf"(?P<prior>{_PDF_DAY_LITERAL})\s+to\s+" if link == "from" else ""
+    tail = wording[match.end():]
+    revised = re.match(rf"\s+{from_date}(?P<date>{_PDF_DAY_LITERAL})(?!\w)", tail)
+    if not revised or re.search(_PDF_DAY_LITERAL, tail[revised.end():]):
+        return named_matter, None, None
+    return named_matter, revised.groupdict().get("prior"), revised["date"]
+
+
+def _pdf_operative_date(text):
+    action_date = rf"(?:{_PDF_SUBMISSION_ACTION}|{_PDF_EFFECTIVE_ACTION})\s*{_PDF_DAY_LITERAL}(?!\w)"
+    for statement in _PDF_SOURCE_SENTENCE.finditer(text):
+        wording = " ".join(statement.group().split())
+        for action in re.finditer(action_date, wording, re.I):
+            # A portal may be described by what its users submit before stating its own opening date.
+            portal_before_action = re.search(r"\bportal\b", wording[:action.start()], re.I)
+            portal_predicate = re.search(r"\b(?:opens|closes|will open|will close)\b", action["object"] or "", re.I)
+            if not (portal_before_action and portal_predicate):
+                return True
+        correction = _PDF_DATE_CORRECTION.match(wording)
+        if correction and re.search(_PDF_DAY_LITERAL, wording[correction.end():]):
+            return True
+    return False
+
+
+def _pdf_correction_context(passage, first, second):
+    left, right = sorted((first, second), key=lambda item: item.start())
+    gap = passage[left.end():right.start()]
+    return not _PDF_SOURCE_SECTION_BREAK.search(gap) and not _pdf_operative_date(gap)
+
+
+def _pdf_key_date_correction(raw_date, before, after, *, effective, matter):
+    """Resolve affirmative corrections in either source order within their matter."""
+    before_end = len(before.rstrip())
+    start = len(before)
+    if before_end and before[before_end - 1] in ".!?;":
+        start = 1 + max(before.rfind(mark, 0, before_end - 1) for mark in ".!?;")
+        section_start = 0
+        for boundary in _PDF_SOURCE_SECTION_BREAK.finditer(before):
+            section_start = boundary.end()
+        start = min(start, section_start)
+    claim_start = len(before) - start
+    claim_end = claim_start + len(raw_date)
+    passage = before[start:] + raw_date + after
+    following_boundary = _PDF_SOURCE_SECTION_BREAK.search(after)
+    section_end = claim_end + (following_boundary.start() if following_boundary else len(after))
+    sentences = []
+    for sentence in _PDF_SOURCE_SENTENCE.finditer(passage):
+        sentences.append(sentence)
+        if sentence.start() >= section_end:
+            break
+    original = current = last_change = None
+    complete = True
+    for index, sentence in enumerate(sentences):
+        correction = _pdf_correction_statement(sentence.group(), effective=effective, matter=matter)
+        if correction is None:
+            continue
+        named, prior, replacement = correction
+        if last_change is not None and (last_change == index - 1 or (
+                named and prior and _pdf_correction_context(passage, sentences[last_change], sentence))):
+            gap = passage[sentences[index - 1].end():sentence.start()]
+            if not named and _PDF_SOURCE_SECTION_BREAK.search(gap):
+                continue
+        else:
+            candidates = [index - 1, index + 1]
+            if named and prior:
+                for direction in (-1, 1):
+                    neighbor = index + direction
+                    while (0 <= neighbor < len(sentences)
+                            and not _pdf_operative_date(sentences[neighbor].group())
+                            and _pdf_correction_context(passage, sentence, sentences[neighbor])):
+                        neighbor += direction
+                    if abs(neighbor - index) > 1:
+                        candidates.append(neighbor)
+            for neighbor in candidates:
+                if not 0 <= neighbor < len(sentences):
+                    continue
+                anchor = sentences[neighbor]
+                # A leading correction must name the matter or name the day being superseded.
+                if neighbor > index and not (named or prior):
+                    continue
+                left, right = sorted((sentence, anchor), key=lambda item: item.start())
+                if not any(item.start() < claim_end and item.end() > claim_start for item in (left, right)):
+                    continue
+                if (not named or abs(neighbor - index) > 1) and not _pdf_correction_context(passage, left, right):
+                    continue
+                prefix_text = before[:start] + passage[:anchor.start()]
+                literal = next((day[0] for day in re.finditer(_PDF_DAY_LITERAL, anchor.group())
+                    if _pdf_key_date_original(anchor.group(), day[0], prefix_text, "", effective=effective, matter=matter)), None)
+                if literal:
+                    break
+            else:
+                continue
+            if original is not None and original != neighbor:
+                return None, False
+            original = neighbor
+            current = literal
+            complete = complete and claim_start <= anchor.start() and anchor.end() <= claim_end
+        if prior and current:
+            try:
+                previous_date = _dates(prior)
+                if previous_date["date_precision"] != "day" or previous_date["start_date"] != _dates(current)["start_date"]:
+                    return None, False
+            except ValueError:
+                return None, False
+        if not replacement:
+            return None, False
+        current, last_change = replacement, index
+        complete = complete and claim_start <= sentence.start() and sentence.end() <= claim_end
+    return (current, complete) if original is not None else None
+
+
+def _pdf_key_date_action(raw_date, literal_date, capture, *, effective, matter):
+    if re.search(_PDF_PREREQUISITE, " ".join(raw_date.split()), re.I):
+        return False
+    kwargs = {"effective": effective, "matter": " ".join(matter.split())}
+    supported = False
+    for before, after in _pdf_source_statements(raw_date, capture, allow_attached=True):
+        revision = _pdf_key_date_correction(raw_date, before, after, **kwargs)
+        if revision is None:
+            if _pdf_key_date_original(raw_date, literal_date, before, after, **kwargs):
+                if _pdf_attached_qualification(after):
+                    return False
+                supported = True
+            continue
+        replacement, complete = revision
+        if (not complete or not replacement or _pdf_attached_qualification(after)
+                or replacement.casefold() != " ".join(literal_date.split()).casefold()):
+            return False
+        supported = True
+    return supported
+
+
+def _pdf_key_date_organizer(name, organizer, proof, capture):
+    item = r"\s+".join(re.escape(word) for word in name.split())
+    entity = re.escape(organizer)
+    role = (
+        rf"(?:the\s+)?{item}(?: submission)?\s+(?:is|will be)\s+(?:hosted|organized|organised)\s+by\s+{entity}"
+        rf"|{entity}\s+(?:hosts|organizes|organises|will host|will organize|will organise)\s+(?:the\s+)?{item}"
+    )
+    excerpt = proof["excerpt"]
+    return (bool(re.fullmatch(role, " ".join(excerpt.split()).rstrip("."), re.I))
+        and any(_pdf_source_statements(excerpt, proof["record_context"]))
+        and any(_pdf_source_statements(excerpt, capture)))
+
+
+def _pdf_linked_version_identity(target, entry, fields, capture):
+    from .capture import extract_html
+
+    identity = entry["source_identity"]
+    if set(identity) != {"kind", "origin_capture", "link_title"}:
+        raise ValueError("linked standard requires an official version link and a separate origin capture")
+    origin = identity["origin_capture"]
+    link_title = identity["link_title"]
+    version_match = re.search(r"\bVersion (\d+(?:\.\d+)+)$", link_title, re.I) if _nonempty(link_title) else None
+    expected = {"requested_url", "final_url", "captured_at", "status", "history", "bytes_base64", "sha256"}
+    if (not isinstance(origin, dict) or set(origin) != expected or origin["status"] != 200
+            or not all(_nonempty(origin[key]) for key in ("final_url", "captured_at", "bytes_base64", "sha256"))
+            or origin["requested_url"] != target["source_url"] or not version_match
+            or not _nonempty(fields.get("name")) or fields["name"].casefold() != link_title.casefold()
+            or not re.search(r"(?<!\w)" + re.escape(link_title) + r"(?![\w.])", target["fields"].get("name") or "", re.I)):
+        raise ValueError("linked standard version does not match the original PDF observation")
+    origin_host = urlsplit(origin["requested_url"]).hostname
+    urls = (origin["requested_url"], origin["final_url"], capture["requested_url"], capture["final_url"])
+    for url in urls:
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or not parts.hostname or not origin_host
+                or not (parts.hostname == origin_host or parts.hostname.endswith("." + origin_host))):
+            raise ValueError("linked standard must remain under the original official publisher")
+    if capture["requested_url"] != capture["final_url"] or timestamp(origin["captured_at"]) > timestamp(capture["captured_at"]):
+        raise ValueError("linked standard requires its own exact final document capture")
+    current_url = origin["requested_url"]
+    if not isinstance(origin["history"], list):
+        raise ValueError("origin redirect history must be an ordered list")
+    for hop in origin["history"]:
+        if (not isinstance(hop, dict) or set(hop) != {"status", "url", "location"}
+                or hop["status"] not in {301, 302, 303, 307, 308} or hop["url"] != current_url
+                or not _nonempty(hop["location"])):
+            raise ValueError("origin redirect history differs from the frozen source")
+        current_url = urljoin(current_url, hop["location"])
+        if urlsplit(current_url).hostname != origin_host or urlsplit(current_url).scheme != "https":
+            raise ValueError("origin redirect must remain under the original publisher")
+    if current_url != origin["final_url"]:
+        raise ValueError("origin redirect history does not reach the retained landing page")
+    body = base64.b64decode(origin["bytes_base64"], validate=True)
+    if hashlib.sha256(body).hexdigest() != origin["sha256"]:
+        raise ValueError("origin HTML bytes differ from their SHA")
+    from .fetch import FetchFailure
+    try:
+        markdown = extract_html(body, base_url=origin["final_url"], charset="utf-8")
+    except FetchFailure as error:
+        raise ValueError("could not read the official version link from the retained origin HTML") from error
+    exact_link = f"[{link_title}]({capture['requested_url']})"
+    if exact_link not in markdown:
+        raise ValueError("origin HTML does not link the named version to the captured formal document")
+    return version_match[1]
+
+
+def _pdf_version_effective_date(version, raw_date, capture):
+    pages = [page for page in capture.split("\f") if raw_date in page]
+    if len(pages) != 1 or len(raw_date.splitlines()) != 2:
+        raise ValueError("linked standard needs both layout lines of its version table row")
+    page = pages[0]
+    preceding, _, following = page.partition(raw_date)
+    header = re.search(r"(?m)^([ \t]*)Release[ \t]{2,}Effective[ \t]*\r?$", preceding)
+    if not header or "VERSION HISTORY" not in preceding.upper():
+        raise ValueError("version row must follow the formal release/effective table header")
+    top, bottom = (re.split(r"[ \t]{2,}", line.strip()) for line in raw_date.splitlines())
+    if len(top) != 4 or len(bottom) != 3 or top[0] != version:
+        raise ValueError("version row must contain separate release and effective dates")
+    for line in following.splitlines()[1:]:
+        if not line.strip() or re.match(r"\s*\d+(?:\.\d+)+\s", line):
+            break
+        if line[len(header[1]) + len("Release") + 2:].strip():
+            raise ValueError("version row has additional date conditions outside the quoted cells")
+    release, effective = (_dates(f"{top[index]} {bottom[index - 1]}") for index in (2, 3))
+    if any(day["date_precision"] != "day" or day["end_date"] for day in (release, effective)):
+        raise ValueError("version row must contain separately readable single-day dates")
+    return effective["start_date"]
+
+
+_CMA_NINTH_SESSION = (
+    "the ninth session of the Conference of the Parties serving as the meeting of the Parties to the Paris Agreement"
+)
+
+
+def _pdf_cma_deadline_derivation(target, entry, fields, evidence):
+    identity = entry["source_identity"]
+    if set(identity) != {"kind", "anchor_capture", "anchor_excerpt"}:
+        raise ValueError("relative deadline requires a separate official session capture and excerpt")
+    anchor = identity["anchor_capture"]
+    anchor_excerpt = identity["anchor_excerpt"]
+    if (not isinstance(anchor, dict) or not all(_nonempty(anchor.get(key)) for key in
+            ("requested_url", "final_url", "captured_at", "title", "tool", "text", "bytes_base64", "sha256"))
+            or not _nonempty(anchor_excerpt)
+            or not re.search(r"technical task force.*outputs", target["fields"].get("name") or "", re.I)):
+        raise ValueError("relative deadline needs the technical task force and official session evidence")
+    for url in (anchor["requested_url"], anchor["final_url"], entry["capture"]["final_url"]):
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname or (
+                parts.hostname != "unfccc.int" and not parts.hostname.endswith(".unfccc.int")):
+            raise ValueError("relative deadline evidence must be from the official UNFCCC publisher")
+    timestamp(anchor["captured_at"])
+    raw = base64.b64decode(anchor["bytes_base64"], validate=True)
+    if (raw.decode("utf-8") != anchor["text"] or hashlib.sha256(raw).hexdigest() != anchor["sha256"]
+            or anchor_excerpt not in anchor["text"]):
+        raise ValueError("session capture bytes or literal excerpt differ")
+    raw_date = fields.get("raw_date") or ""
+    relative_excerpt = evidence["deadline_date"]["excerpt"]
+    wording = " ".join(raw_date.split())
+    relative = "four weeks prior to " + _CMA_NINTH_SESSION
+    required = "requests the technical task force to submit to the secretariat its outputs referred to in paragraph 26 above"
+    if (" ".join(relative_excerpt.split()).casefold() != relative.casefold()
+            or not re.search(re.escape(required + " by no later than " + relative), wording, re.I)
+            or not any(_pdf_source_statements(raw_date, entry["capture"]["text"]))
+            or any(evidence[key]["excerpt"] != relative_excerpt or raw_date not in evidence[key]["record_context"]
+                for key in ("deadline_date", "date_precision"))):
+        raise ValueError("relative deadline must retain the task-force submission and full session-relative wording")
+    dated_session = " ".join(anchor_excerpt.split())
+    schedule = re.search(r"^\d+\. Accepts .*?\bhost\b.*?" + re.escape(_CMA_NINTH_SESSION)
+        + r" in [A-Za-z -]+ from [A-Za-z]+, (\d{1,2} [A-Za-z]+), to [A-Za-z]+, (\d{1,2} [A-Za-z]+) (\d{4})",
+        dated_session, re.I)
+    if not schedule:
+        raise ValueError("official session excerpt must name the same session and its opening day")
+    start, end = (_dates(f"{schedule[index]} {schedule[3]}") for index in (1, 2))
+    if any(value["date_precision"] != "day" or value["end_date"] for value in (start, end)) or start["start_date"] > end["start_date"]:
+        raise ValueError("official session must state two valid calendar days in chronological order")
+    if (date.fromisoformat(start["start_date"]) - timedelta(weeks=4)).isoformat() != fields["deadline_date"]:
+        raise ValueError("derived deadline must be exactly four weeks before the verified session opening")
+    return {"anchor_date": start["start_date"], "anchor_url": anchor["final_url"], "weeks_before": 4}
+
+
+def _pdf_key_date_fields(fields, evidence, text, *, linked_version=None, deadline_derivation=None):
+    """Check normalized PDF date types against one literal source passage."""
+    effective = fields.get("event_type") == "effective_date"
+    submission = fields.get("deadline_type") == "submission"
+    if not (effective or submission):
+        return set()
+    date_field = "start_date" if effective else "deadline_date"
+    invalid = ("deadline_type", "deadline_date", "end_date") if effective else ("start_date", "end_date")
+    if (not fields.get(date_field) or fields.get("date_precision") != "day"
+            or any(fields.get(key) is not None for key in invalid)
+            or submission and fields.get("event_type") != "deadline"
+            or not _nonempty(fields.get("raw_date"))):
+        raise ValueError("PDF effective dates and submission deadlines need a single explicit day and literal conditions")
+    normalized = {"event_type"} if effective else {"event_type", "deadline_type"}
+    raw_date = fields["raw_date"]
+    if fields.get("organizer") and not _pdf_key_date_organizer(
+            fields["name"], fields["organizer"], evidence["organizer"], text):
+        raise ValueError("PDF key date organizer must be explicitly identified as organizing the same matter")
+    if linked_version:
+        if (not effective or fields.get("organizer") or any(
+                evidence[key]["excerpt"] != raw_date or raw_date not in evidence[key]["record_context"]
+                for key in (date_field, "date_precision", "raw_date"))
+                or evidence["event_type"]["excerpt"].casefold() != "effective"
+                or _pdf_version_effective_date(linked_version, raw_date, text) != fields[date_field]):
+            raise ValueError("linked standard date must be the effective day in the approved version row")
+        return normalized
+    for key in normalized | {date_field, "date_precision", "raw_date"}:
+        excerpt, context = evidence[key]["excerpt"], evidence[key]["record_context"]
+        if excerpt not in raw_date or raw_date not in context:
+            raise ValueError("PDF key date evidence must bind to the same literal conditions")
+    action = r"\b(?:effective|applicable|appl(?:y|ies)|takes? effect|enters? into force)\b" if effective else (
+        r"\b(?:submit(?:s|ted|ting)?|submissions?)\b")
+    proof = evidence["event_type" if effective else "deadline_type"]
+    if not re.search(action, proof["excerpt"], re.I):
+        raise ValueError("PDF key date evidence must state the effective or submission action")
+    if deadline_derivation:
+        return normalized
+    date_text = evidence[date_field]["excerpt"]
+    dates = _dates(date_text)
+    if dates["end_date"] is not None or dates["date_precision"] != "day":
+        raise ValueError("PDF key date evidence cannot collapse a date interval")
+    if not _pdf_key_date_action(raw_date, date_text, text, effective=effective, matter=fields["name"]):
+        raise ValueError("PDF key date must directly follow the affirmative effective or submission deadline action for the same matter with its full conditions")
+    return normalized
+
+
+def validate_observation(target, entry, *, publication_date_only=False, date_fields_only=False, activity_dates_only=False, strict_date_types=False, strict_ranges=False):
+
     """Validate actual archived UTF-8 tool output and literal public field scope.
 
     Semantic record association is the checker's and independent reviewer's job.
@@ -203,10 +753,26 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
         if not _nonempty(capture.get(key)):
             raise ValueError("source capture is incomplete: " + key)
     date_only = publication_date_only or date_fields_only or activity_dates_only
+    fields = entry["public_fields"]
+    identity = entry.get("source_identity")
+    linked_version = None
+    relative_deadline = isinstance(identity, dict) and identity.get("kind") == "relative_cma_deadline"
+    if isinstance(identity, dict) and identity.get("kind") == "official_version_link":
+        if (date_only or target.get("entity_kind") != "pdf_meeting" or target.get("check_kind") != "meetings"
+                or not isinstance(fields, dict) or fields.get("event_type") != "effective_date"):
+            raise ValueError("official version links apply only to PDF standards' effective dates")
+        linked_version = _pdf_linked_version_identity(target, entry, fields, capture)
+    if relative_deadline and (date_only or target.get("entity_kind") != "pdf_meeting"
+            or target.get("check_kind") != "meetings" or not isinstance(fields, dict)
+            or fields.get("event_type") != "deadline" or fields.get("deadline_type") != "submission"
+            or fields.get("date_precision") != "day" or not _nonempty(fields.get("raw_date"))
+            or not fields.get("deadline_date") or fields.get("organizer")):
+        raise ValueError("relative CMA basis applies only to a PDF submission deadline")
     source_less_pdf_meeting = (target.get("entity_kind") == "pdf_meeting"
         and target.get("check_kind") == "meetings" and target.get("source_url") == ""
         and not target["fields"].get("source_urls"))
-    if capture["requested_url"] != target["source_url"] and not date_only and not source_less_pdf_meeting:
+    if (capture["requested_url"] != target["source_url"] and not date_only
+            and not source_less_pdf_meeting and not linked_version):
         raise ValueError("capture requested URL differs from observation")
     _url(capture["requested_url"]); _url(capture["final_url"])
     timestamp(capture["captured_at"])
@@ -241,7 +807,6 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
                 or not _nonempty(identity["excerpt"]) or identity["excerpt"] not in text
                 or not _nonempty(identity["reason"])):
             raise ValueError("date-only capture needs literal same-article source identity for independent review")
-    fields = entry["public_fields"]
     evidence = entry["field_evidence"]
     if not isinstance(evidence, dict):
         raise ValueError("owner field_evidence must be an object")
@@ -284,6 +849,11 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
     access = entry.get("access_status")
     if access not in {"accessible", "unavailable", "failed"} or fields and access != "accessible":
         raise ValueError("unsupported source access cannot establish public facts")
+    binding = target.get("source_binding")
+    calendar_action = binding.get("calendar_action") if isinstance(binding, dict) else None
+    calendar_action_labels = {"name", "event_type", "deadline_type"} if calendar_action else set()
+    pdf_key_date = kind == "meetings" and target["entity_kind"] == "pdf_meeting" and (
+        fields.get("event_type") == "effective_date" or fields.get("deadline_type") == "submission")
     for key, value in fields.items():
         proof = evidence[key]
         if not isinstance(proof, dict):
@@ -296,7 +866,15 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
         if key == "activity_dates" and activity_dates_only:
             from .owner_dates import validate_activity_dates
             validate_activity_dates(value, entry)
+        elif (linked_version and key in {"start_date", "date_precision"}
+                or relative_deadline and key in {"deadline_date", "date_precision"}):
+            continue  # The two-source date proof is checked below.
         elif key in {"start_date", "end_date", "date_precision", "deadline_date", "publication_date", "updated_date", "revision_date"}:
+            scalar_date = key in {"publication_date", "deadline_date", "updated_date", "revision_date"}
+            if strict_ranges and date_only and scalar_date:
+                # Check the literal before ordinal normalization can hide an invalid end.
+                if _dates(excerpt, strict=True)["end_date"] is not None:
+                    raise ValueError("public date exceeds explicit source precision: " + key)
             date_text = re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", excerpt, flags=re.I) if date_only else excerpt
             if date_only:
                 date_text = re.sub(r"(?<=\d)\s+of\s+", " ", date_text, flags=re.I).replace(",", "")
@@ -316,7 +894,7 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
                     date_text = datetime.strptime(date_text, pattern).date().isoformat()
                 elif date_format is not None:
                     raise ValueError("explicit date_format differs from literal publication date")
-            dates = _dates(date_text)
+            dates = _dates(date_text, strict=strict_ranges)
             normalization = proof.get("date_normalization") if date_only else None
             if normalization == "month_midpoint":
                 if (dates["date_precision"] != "month" or dates["end_date"] is not None
@@ -328,15 +906,23 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
             else:
                 expected = dates["start_date"] if key in {"deadline_date", "publication_date", "updated_date", "revision_date"} else dates[key]
             invalid_precision = dates["date_precision"] == "unknown" or (
-                key in {"publication_date", "deadline_date", "updated_date", "revision_date"}
-                and dates["date_precision"] != ("month" if normalization == "month_midpoint" else "day"))
+                scalar_date
+                and (strict_ranges and dates["end_date"] is not None
+                    or dates["date_precision"] != ("month" if normalization == "month_midpoint" else "day")))
             if value != expected or invalid_precision:
                 raise ValueError("public date exceeds explicit source precision: " + key)
         elif key == "summary":
             if not _nonempty(value) or proof.get("support") != "complete":
                 raise ValueError("public summary needs complete semantic support for independent review")
+        elif key in calendar_action_labels or pdf_key_date and key in {"event_type", "deadline_type"}:
+            continue
         elif not _nonempty(value) or value.casefold() not in excerpt.casefold():
             raise ValueError("public text must be an exact source excerpt: " + key)
+    deadline_derivation = _pdf_cma_deadline_derivation(target, entry, fields, evidence) if relative_deadline else None
+    if calendar_action and fields:
+        from climate_monitor.edition6_calendar_actions import validate_owner_action
+
+        validate_owner_action(calendar_action, fields, evidence, capture)
     if fields:
         if kind == "articles" and not date_only:
             if not fields.get("title") or not fields.get("summary") or evidence["summary"].get("section") != "article_body":
@@ -345,13 +931,15 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
             raise ValueError("meeting scope needs explicit identity and dates")
         if kind == "meetings":
             from climate_monitor.meetings import EVENT_TYPES, EVENT_STATUSES, DEADLINE_TYPES
+            normalized = (_pdf_key_date_fields(fields, evidence, text, linked_version=linked_version,
+                deadline_derivation=deadline_derivation) if pdf_key_date else set())
             for key, allowed_values in (("event_type", EVENT_TYPES), ("status", EVENT_STATUSES), ("deadline_type", DEADLINE_TYPES)):
-                if fields.get(key) is not None and fields[key] not in allowed_values:
+                if key not in normalized and key not in calendar_action_labels and fields.get(key) is not None and fields[key] not in allowed_values:
                     raise ValueError("unsupported normalized meeting value: " + key)
             if target["entity_kind"] == "meeting" and not all(fields.get(key) for key in ("event_type", "status")):
                 raise ValueError("native meeting scope needs supported event_type and status")
-            if fields.get("start_date"):
-                dates = _dates(evidence["start_date"]["excerpt"])
+            if fields.get("start_date") and not linked_version:
+                dates = _dates(evidence["start_date"]["excerpt"], strict=strict_ranges)
                 if fields.get("end_date") != dates["end_date"] or fields.get("date_precision") != dates["date_precision"]:
                     raise ValueError("public meeting interval must retain the explicit source bounds")
     excluded = sorted(key for key, value in target["fields"].items() if value is not None and value != "" and key != "source_document_sha256" and fields.get(key) != value)
@@ -359,11 +947,15 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
         excluded = []
     if entry.get("excluded_fields") != excluded:
         raise ValueError("excluded original fields must be complete and exact")
+    if deadline_derivation:
+        fields = {**fields, "deadline_derivation": deadline_derivation}
     return {"public_fields": fields, "original_verification_status": original, "excluded_fields": excluded,
         "verification_status": "verified" if fields else "conflict" if original == "conflict" else "unchecked"}
 
 
-def validate_manifest(manifest, *, require_current_taxonomy=True, strict_date_types=False):
+def validate_manifest(manifest, *, require_current_taxonomy=True, strict_date_types=False, strict_ranges=None):
+    if strict_ranges is None:
+        strict_ranges = strict_date_types
     from .identity import SCOPE as IDENTITY_SCOPE, _validate as validate_identity_manifest
     if isinstance(manifest, dict) and manifest.get("schema_version") == IDENTITY_SCOPE:
         return validate_identity_manifest(manifest)
@@ -373,7 +965,9 @@ def validate_manifest(manifest, *, require_current_taxonomy=True, strict_date_ty
     if not all(_nonempty(manifest["plan"].get(key)) for key in ("entity_kind", "entity_id")):
         raise ValueError("owner plan entity_kind and entity_id must be nonempty strings")
     if manifest.get("schema_version") == DATE_CHECK_VERSION:
-        return validate_date_manifest(manifest)
+        return validate_date_manifest(manifest, strict_ranges=strict_ranges)
+    if "collection_archive" in manifest:
+        raise ValueError("collection archive requires its own PDF article date check")
     version = manifest.get("schema_version")
     if version not in {CHECK_VERSION, EDITORIAL_CHECK_VERSION} or manifest["plan"].get("schema_version") != PLAN_VERSION:
         raise ValueError("unsupported owner-agent check format")
@@ -407,7 +1001,7 @@ def validate_manifest(manifest, *, require_current_taxonomy=True, strict_date_ty
         if target not in targets or key in seen:
             raise ValueError("owner check contains a duplicate or unplanned target")
         seen.add(key)
-        validate_observation(target, entry, strict_date_types=strict_date_types)
+        validate_observation(target, entry, strict_date_types=strict_date_types, strict_ranges=strict_ranges)
         if version == EDITORIAL_CHECK_VERSION:
             _validate_editorial_metadata(entry.get("editorial_metadata"), taxonomy_identity=taxonomy,
                 public_fields=entry["public_fields"], capture=entry["capture"])
@@ -470,6 +1064,7 @@ def _ingest_one(connection, database, manifest, apply):
         if digest(current) != digest(previous) or not any(value["run_id"] == run_id for value in previous["dependencies"].get(prefix + "_check_runs", [])):
             raise ValueError("owner check repeat has changed live sources or candidate")
         return {"status": "no-op", "run_id": run_id, "candidate_sha256": latest[0]}
+    validate_manifest(manifest, strict_date_types=True, strict_ranges=True)
     current = _plan(connection, database, plan["entity_kind"], plan["entity_id"])
     if current != plan:
         raise ValueError("owner check plan is stale; export and reconcile a new live plan")
@@ -519,7 +1114,7 @@ def prepare_owner_checks(database, manifests, *, root):
     with _transaction(database, root, False) as connection:
         for index, manifest in enumerate(manifests):
             try:
-                validate_manifest(manifest, strict_date_types=True)
+                validate_manifest(manifest, strict_date_types=True, strict_ranges=False)
                 plan = manifest["plan"]
                 key = (plan["entity_kind"], plan["entity_id"])
                 if Path(plan["registry_database"]).resolve() != database or keys.count(key) != 1:
@@ -556,7 +1151,7 @@ def ingest_owner_check(database, manifest, *, queue_dir, backup_dir=None, apply=
             raise ValueError("owner check batch must contain 1 to 100 manifests")
         keys = set()
         for item in manifests:
-            validate_manifest(item, strict_date_types=True)
+            validate_manifest(item, strict_date_types=True, strict_ranges=False)
             if Path(item["plan"]["registry_database"]).resolve() != database:
                 raise ValueError("owner plan belongs to another Registry")
             if item.get("schema_version") != "article_identity_relations.v1" and len({entry["target"]["check_kind"] for entry in item["observations"]}) != 1:
@@ -632,6 +1227,10 @@ def public_owner_verification(snapshot, target, row, packet, reviews, *, legacy_
     verification = {**outcome, "verification_basis": version, "actor": packet["actor"],
         "checked_at": row["checked_at"], "source_url": target["source_url"], "final_url": capture["final_url"],
         "capture_sha256": capture["sha256"]}
+    identity = packet["owner_observation"].get("source_identity")
+    if isinstance(identity, dict) and identity.get("kind") == "official_version_link":
+        origin = identity["origin_capture"]
+        verification["official_version_origin"] = {"landing_url": origin["final_url"], "sha256": origin["sha256"]}
     if version == EDITORIAL_CHECK_VERSION:
         metadata = packet["editorial_metadata"]
         public_metadata = None if metadata is None else {"categories": list(metadata["categories"]), "keywords": list(metadata["keywords"])}
@@ -822,7 +1421,7 @@ def _approve_one(connection, database, receipt, apply):
         for row in snapshot["tables"].get(prefix + "_check_attempts", []):
             packet = json.loads(row["packet_json"])
             if packet.get("schema_version") in {CHECK_VERSION, EDITORIAL_CHECK_VERSION} and row["attempt_id"] in {item["attempt_id"] for item in receipt["source_checks"]}:
-                validate_observation(packet["owner_observation"]["target"], packet["owner_observation"], strict_date_types=True)
+                validate_observation(packet["owner_observation"]["target"], packet["owner_observation"], strict_date_types=True, strict_ranges=not repeat)
                 baseline = packet["baseline"]["expected_state"]
                 if plan["expected_state"]["is_visible"] != baseline["is_visible"] or (not repeat and plan["expected_state"]["published_candidate_sha256"] != baseline["published_candidate_sha256"]):
                     raise ValueError("owner review publication or visibility binding changed")

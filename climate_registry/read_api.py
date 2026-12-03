@@ -313,12 +313,14 @@ def filter_pdf_articles(
         searchable = _pdf_article_search_text(item)
         if query and query.casefold() not in searchable:
             continue
-        latest = item["occurrences"][0] if item["occurrences"] else {}
-        selected.append({key: value for key, value in item.items() if key != "occurrences"} | {
-            "publication_date": item.get("publication_date") or None,
-            "occurrence_count": len(item["occurrences"]), "latest_occurrence": latest,
-        })
-    return sort_articles_by_publication_date(selected) if date_order else selected
+        selected.append(dict(item))
+    if date_order:
+        sort_articles_by_publication_date(selected)
+    return [{key: value for key, value in item.items() if key != "occurrences"} | {
+        "publication_date": item.get("publication_date") or None,
+        "occurrence_count": len(item["occurrences"]),
+        "latest_occurrence": item["occurrences"][0] if item["occurrences"] else {},
+    } for item in selected]
 
 
 def filter_article_cards(
@@ -354,6 +356,23 @@ def filter_article_cards(
     return sort_articles_by_publication_date(selected)
 
 
+def _pdf_calendar_sort_key(item):
+    return (item.get("start_date") or item.get("deadline_date") or "9999",
+        item.get("name") or "", item.get("occurrence_id") or "")
+
+
+def _pdf_calendar_search_text(item):
+    from climate_monitor.meeting_fields import key_date_label
+    return " ".join((item.get("name") or "", item.get("kind") or "", key_date_label(item) or "",
+        item.get("raw_date") or "", item.get("summary") or "", " ".join(item.get("source_urls") or []))).casefold()
+
+
+def _meeting_search_text(item):
+    from climate_monitor.meeting_fields import key_date_label
+    return " ".join(str(value or "") for value in (item.get("name"), item.get("organizer"),
+        item.get("relevance_reason"), item.get("raw_date"), key_date_label(item))).casefold()
+
+
 def page_pdf_calendar_items(
     items: list[dict[str, Any]], *, page: int, page_size: int, query: str = "", kind: str = "",
 ) -> dict[str, Any]:
@@ -364,16 +383,10 @@ def page_pdf_calendar_items(
     for item in items:
         if kind and kind.casefold() not in str(item.get("kind", "")).casefold():
             continue
-        searchable = " ".join((
-            item.get("name") or "", item.get("kind") or "", item.get("raw_date") or "",
-            item.get("summary") or "", " ".join(item.get("source_urls") or []),
-        )).casefold()
-        if query and query.casefold() not in searchable:
+        if query and query.casefold() not in _pdf_calendar_search_text(item):
             continue
         selected.append(item)
-    selected.sort(key=lambda item: (
-        item.get("start_date") or "9999", item.get("name") or "", item.get("occurrence_id") or "",
-    ))
+    selected.sort(key=_pdf_calendar_sort_key)
     total = len(selected)
     offset = (page - 1) * page_size
     return {"items": selected[offset:offset + page_size], "pagination": _pagination(page, page_size, total)}
@@ -1243,8 +1256,7 @@ class RegistryReader:
                     if value.get("source_document_sha256") == document_sha256
                     and (allowed_articles is None or value.get("occurrence_id") in allowed_articles)]
                 if occurrences:
-                    articles_by_id[article_id] = {**article, "occurrences": deduplicate_pdf_occurrences(
-                        occurrences, preserve_first_identity=True)}
+                    articles_by_id[article_id] = self._pdf_report_article(article, occurrences, preserve_first_identity=True)
         for identity, (source_ids, snapshot, occurrences) in semantic_entries.items():
             if identity not in selected_articles:
                 continue
@@ -1307,8 +1319,7 @@ class RegistryReader:
         self._restore_approved_calendar_fields(connection, calendars, approved_documents)
         if calendars:
             calendars = self.resolve_pdf_meeting_identities(calendars)
-        calendars.sort(key=lambda value: (value.get("start_date") or "9999", value.get("name") or "",
-            value.get("occurrence_id") or ""))
+        calendars.sort(key=_pdf_calendar_sort_key)
         item.update({"edition": document.get("edition"), "reporting_period": document.get("reporting_period"),
             "period_start": document_row.get("period_start"), "period_end": document_row.get("period_end"),
             **adopted_summary(connection, document_sha256, document),
@@ -1378,7 +1389,9 @@ class RegistryReader:
                 "WHERE o.source_document_sha256=? AND COALESCE(json_extract(o.occurrence_json, '$.summary_basis'), '') "
                 "!= 'verbatim_pdf_calendar_row' ORDER BY a.rowid", (document_sha256,)).fetchall()
             calendars = connection.execute("SELECT occurrence_id FROM pdf_intake_calendar_items "
-                "WHERE source_document_sha256=? ORDER BY start_date, name, occurrence_id", (document_sha256,)).fetchall()
+                "WHERE source_document_sha256=? "
+                "ORDER BY COALESCE(NULLIF(start_date,''), NULLIF(json_extract(item_json,'$.deadline_date'),''), '9999'), "
+                "name, occurrence_id", (document_sha256,)).fetchall()
         return list(dict.fromkeys([("article", pdf_article_group_key(dict(row))) for row in articles
             if allowed_occurrence_ids is None or row["occurrence_id"] in allowed_occurrence_ids])) + [
             ("calendar", row[0]) for row in calendars
@@ -1466,10 +1479,26 @@ class RegistryReader:
             payload = deepcopy(stored)
             from .pdf_summary import public_adopted_summary
             payload.update(public_adopted_summary(payload))
-            if allowed_occurrence_ids is not None:
-                for article in payload["articles"]:
-                    article["occurrences"] = [row for row in article["occurrences"] if row["occurrence_id"] in allowed_occurrence_ids]
-                payload["articles"] = [article for article in payload["articles"] if article["occurrences"]]
+            from .owner_dates import PDF_SOURCE_DATES
+            originals = {row["article_id"]: row for row in self.static_snapshot.get("pdf_articles", [])}
+            articles = []
+            for article in payload["articles"]:
+                original = originals.get(article["article_id"])
+                if original and not article.get("identity_mapping") and (
+                        allowed_occurrence_ids is not None or PDF_SOURCE_DATES in article
+                        or self.legacy_pdf_date_context(original)):
+                    mappings = original.get("canonical_occurrence_mappings", {})
+                    owner = article.get("core_article_id") or article.get("canonical_display_article_id")
+                    rows = [row for row in original["occurrences"] if row.get("source_document_sha256") == document_sha256
+                        and (not mappings or mappings.get(row["occurrence_id"]) == owner)
+                        and (allowed_occurrence_ids is None or row["occurrence_id"] in allowed_occurrence_ids)]
+                    if rows:
+                        articles.append(self._pdf_report_article(original, rows, preserve_first_identity=True))
+                elif allowed_occurrence_ids is None:
+                    articles.append(article)
+                elif rows := [row for row in article["occurrences"] if row["occurrence_id"] in allowed_occurrence_ids]:
+                    articles.append(self.scope_pdf_article(article, rows))
+            payload["articles"] = articles
             if allowed_calendar_ids is not None:
                 payload["calendar_items"] = [row for row in payload["calendar_items"] if row["occurrence_id"] in allowed_calendar_ids]
             if module_keys is not None:
@@ -1526,7 +1555,7 @@ class RegistryReader:
                 for article in self.pdf_articles_all(include_linked=True, allowed_occurrence_ids=allowed_occurrence_ids):
                     occurrences = [value for value in article["occurrences"] if value.get("source_document_sha256") == document_sha256]
                     if occurrences:
-                        articles_by_id[article["article_id"]] = {**article, "occurrences": occurrences}
+                        articles_by_id[article["article_id"]] = self._pdf_report_article(article, occurrences)
                 article_order = [row[0] for row in connection.execute(
                     "SELECT article_id FROM pdf_intake_articles WHERE EXISTS (SELECT 1 FROM pdf_intake_article_occurrences o "
                     "WHERE o.article_id=pdf_intake_articles.article_id AND o.source_document_sha256=?)",
@@ -1564,10 +1593,9 @@ class RegistryReader:
             for article_row in connection.execute("""SELECT * FROM pdf_intake_articles a WHERE EXISTS (
                 SELECT 1 FROM pdf_intake_article_occurrences o WHERE o.article_id=a.article_id AND o.source_document_sha256=?)""", (document_sha256,)):
                 payload = self._pdf_article_payload(connection, article_row, allowed_occurrence_ids=allowed_occurrence_ids, occurrence_owners=occurrence_owners, public_source_connection=getattr(self, "_snapshot_source_connection", None))
-                occurrences = deduplicate_pdf_occurrences([value for value in payload["occurrences"]
-                    if value.get("source_document_sha256") == document_sha256])
+                occurrences = [value for value in payload["occurrences"] if value.get("source_document_sha256") == document_sha256]
                 if occurrences:
-                    articles.append({**payload, "occurrences": occurrences})
+                    articles.append(self._pdf_report_article(payload, occurrences))
             source = document.get("source") or {}
             item.update({"edition": document.get("edition"), "reporting_period": document.get("reporting_period"),
                 "period_start": row["period_start"], "period_end": row["period_end"],
@@ -2123,6 +2151,16 @@ class RegistryReader:
     @staticmethod
     def _apply_reviewed_date_fields(value, snapshot):
         display = (snapshot.get("derived_display") or snapshot.get("static_payload") or {}) if snapshot else {}
+        if value.get("occurrence_id"):
+            from .article_dates import pdf_date_fields_for_source
+            from .owner_dates import REVIEWED_COLLECTION
+            scoped = pdf_date_fields_for_source(display, value, source_only=True)
+            if scoped is not display and scoped.get(REVIEWED_COLLECTION):
+                evidence = scoped[REVIEWED_COLLECTION + "_evidence"]
+                if evidence.get("review_id"):
+                    value[REVIEWED_COLLECTION] = scoped[REVIEWED_COLLECTION]
+                    value[REVIEWED_COLLECTION + "_evidence"] = evidence
+            display = scoped
         if snapshot and snapshot.get("static_payload") and display.get("content_update"):
             from .article_dates import validate_exported_content_update
             bundle = validate_exported_content_update(display)
@@ -2215,6 +2253,152 @@ class RegistryReader:
                 RegistryReader._apply_reviewed_date_fields(value, snapshot)
         return result
 
+    def legacy_pdf_date_context(self, article):
+        """Read the date bindings of the exact current public PDF candidate."""
+        from contextlib import nullcontext
+        from .owner_dates import OVERLAY, PDF_SOURCE_DATES, approved_pdf_date_context
+        from .publication import digest
+        from .verification import evaluate_snapshot, review_context
+
+        reference = article.get("record_reference") or {}
+        sha = reference.get("candidate_sha256")
+        if (PDF_SOURCE_DATES in article or reference.get("entity_kind") != "pdf_article" or not sha
+                or not any(article.get(field + "_verification") for field in ("publication_date", "updated_date", "revision_date"))):
+            return None
+        if self.static_snapshot is not None:
+            return self.static_snapshot.get("pdf_date_scopes", {}).get(sha)
+        if not self.public:
+            return None
+        reader_connection = (getattr(self, "_snapshot_connection", None) if getattr(self, "_snapshot_direct", False)
+            else getattr(self, "_snapshot_source_connection", None))
+        with (nullcontext(reader_connection) if reader_connection is not None else self._source_connection()) as connection:
+            row = connection.execute("""SELECT c.snapshot_json FROM registry_publication p
+                JOIN registry_candidates c ON c.candidate_sha256=p.published_candidate_sha256
+                WHERE p.entity_kind='pdf_article' AND p.entity_id=? AND p.is_visible=1 AND c.candidate_sha256=?
+                AND json_type(c.snapshot_json,'$.publication_date_only')='object'""",
+                (reference["entity_id"], sha)).fetchone()
+            if row is None:
+                return None
+            snapshot = json.loads(row[0])
+            if digest(snapshot) != sha:
+                raise RegistryContractError("published PDF date scope hash differs")
+            reviews = review_context(connection, candidate_sha256=sha).get(sha, ())
+            verdict = evaluate_snapshot(snapshot, reviews=reviews)
+            if not verdict.get(OVERLAY):
+                raise RegistryContractError("published PDF date scope lacks an exact approval")
+            return approved_pdf_date_context(snapshot, verdict)
+
+    @staticmethod
+    def _replace_pdf_date_fields(payload, scoped, *, keep=()):
+        from .owner_dates import REVIEWED_COLLECTION
+        for field in ("publication_date", "updated_date", "revision_date", REVIEWED_COLLECTION):
+            if field in keep:
+                continue
+            for key in (field, field + "_evidence", field + "_verification"):
+                payload.pop(key, None)
+                if key in scoped:
+                    payload[key] = scoped[key]
+
+    @classmethod
+    def _pdf_source_rows(cls, article, occurrences):
+        from .article_dates import pdf_date_fields_for_source
+        source_rows = []
+        for occurrence in occurrences:
+            row = dict(occurrence)
+            cls._replace_pdf_date_fields(row, pdf_date_fields_for_source(article, occurrence, source_only=True))
+            source_rows.append(row)
+        return source_rows
+
+    def pdf_article_source_dates(self, article):
+        """Attach exact legacy owner dates before choosing a display occurrence."""
+        from .owner_dates import PDF_SOURCE_DATES
+        context = self.legacy_pdf_date_context(article)
+        if not context or not context["occurrences"]:
+            return article
+        scoped = {**article, PDF_SOURCE_DATES: context}
+        scoped["occurrences"] = self._pdf_source_rows(scoped, article["occurrences"])
+        return scoped
+
+    def pdf_article_appearances(self, article):
+        """Apply approved dates to each appearance while retaining the article's own dates."""
+        scoped = self.pdf_article_source_dates(article)
+        if scoped is article:
+            return article
+        return {**article, "occurrences": scoped["occurrences"]}
+
+    def scope_pdf_article(self, article, occurrences):
+        from .article_dates import pdf_date_primary_occurrence
+        from .owner_dates import PDF_SOURCE_DATES
+
+        if PDF_SOURCE_DATES in article:
+            return self._pdf_article_with_occurrences(article, occurrences)
+        # A legacy article has aggregate dates in its DTO. Rebuild its scoped dates from approved sources.
+        context = self.legacy_pdf_date_context(article) or {"primary_occurrence_id": None, "occurrences": {}}
+        scoped = {**article, PDF_SOURCE_DATES: context}
+        manual = {field: decision for field, decision in article.get("manual_date_overrides", {}).items()
+            if decision.get("scope") == "record"}
+        scoped.pop("manual_date_overrides", None)
+        if manual:
+            scoped["manual_date_overrides"] = manual
+        for key in ("first_collected_at", "collected_at", "date_observations", "content_update",
+                "content_update_candidate_sha256"):
+            scoped.pop(key, None)
+        if "available_content" in scoped:
+            scoped["available_content"] = {key: value for key, value in (scoped["available_content"] or {}).items()
+                if key != "collection_observations"}
+        source_rows = self._pdf_source_rows(scoped, occurrences)
+        scoped["occurrences"] = source_rows
+        self._replace_pdf_date_fields(scoped, pdf_date_primary_occurrence(scoped) or {}, keep=manual)
+        return self._pdf_article_with_occurrences(scoped, source_rows)
+
+    @staticmethod
+    def _project_pdf_content_date(payload, snapshot):
+        from .article_dates import content_date_projection, pdf_date_fields_for_source, pdf_date_primary_occurrence
+        from .owner_dates import PDF_SOURCE_DATES
+        payload.update(content_date_projection(payload, snapshot))
+        context = payload.get(PDF_SOURCE_DATES)
+        if context is None:
+            return
+        RegistryReader._replace_pdf_date_fields(payload, pdf_date_fields_for_source(payload))
+        primary = pdf_date_primary_occurrence(payload)
+        owner = primary.get("owner_agent_verification") if primary else None
+        if owner != payload.get("owner_agent_verification"):
+            for key in ("owner_agent_verification", "checked_source_url", "original_source_url",
+                    "editorial_metadata_provenance", "summary_provenance"):
+                payload.pop(key, None)
+            payload.update(categories=[], keywords=[], metadata_provenance={}, summary=None)
+            if primary:
+                _pdf_owner_source_reference(payload, [primary])
+                if metadata := owner.get("editorial_metadata"):
+                    payload.update(categories=list(metadata["categories"]), keywords=list(metadata["keywords"]),
+                        metadata_provenance={"categories": "owner_reviewed_editorial_classification",
+                            "keywords": "owner_reviewed_editorial_classification"})
+                    payload["editorial_metadata_provenance"] = {key: owner[key] for key in
+                        ("taxonomy_id", "taxonomy_sha256", "editorial_metadata_sha256", "capture_sha256",
+                            "public_fields_sha256", "review_id")}
+        occurrence_ids = {row["occurrence_id"] for row in payload["occurrences"]}
+        payload[PDF_SOURCE_DATES] = {**context, "occurrences": {key: dates
+            for key, dates in context["occurrences"].items() if key in occurrence_ids}}
+
+    def _pdf_report_article(self, article, occurrences, *, preserve_first_identity=False):
+        from .owner_dates import PDF_SOURCE_DATES
+
+        # The PDF is itself a scope. Apply its source evidence before selecting a representative.
+        prepared = self.pdf_article_source_dates({**article, "occurrences": occurrences})
+        if self.public and len(article["occurrences"]) > 1 and PDF_SOURCE_DATES not in prepared and any(
+                article.get(field + "_verification") for field in ("publication_date", "updated_date", "revision_date")):
+            prepared = self.scope_pdf_article(prepared, occurrences)
+        rows = deduplicate_pdf_occurrences(prepared["occurrences"], preserve_first_identity=preserve_first_identity)
+        return self._pdf_article_with_occurrences(prepared, rows)
+
+    @classmethod
+    def _pdf_article_with_occurrences(cls, article, occurrences):
+        from .owner_dates import PDF_SOURCE_DATES
+        scoped = {**article, "occurrences": occurrences}
+        if PDF_SOURCE_DATES in scoped:
+            cls._project_pdf_content_date(scoped, None)
+        return scoped
+
     @classmethod
     def _pdf_article_payload(cls, connection: sqlite3.Connection, row: sqlite3.Row,
         *, allowed_occurrence_ids: set[str] | None = None, occurrence_owners=None, public_source_connection=None) -> dict[str, Any]:
@@ -2298,8 +2482,7 @@ class RegistryReader:
                 public=bool(connection.execute("SELECT 1 FROM sqlite_temp_master WHERE name='public_snapshot_metadata'").fetchone())):
             _pdf_owner_source_reference(payload,occurrences,snapshot)
         if snapshot is not None:
-            from .article_dates import content_date_projection
-            payload.update(content_date_projection(payload, date_snapshot))
+            cls._project_pdf_content_date(payload, date_snapshot)
         mappings={item["occurrence_id"]:occurrence_owners[item["occurrence_id"]] for item in occurrences
             if item["occurrence_id"] in (occurrence_owners or {})}
         if mappings:
@@ -2338,6 +2521,11 @@ class RegistryReader:
                     continue
                 item = deepcopy(original)
                 item.setdefault("collected_at", None)
+                if allowed_occurrence_ids is not None:
+                    occurrences = [row for row in item["occurrences"] if row["occurrence_id"] in allowed_occurrence_ids]
+                    if not occurrences:
+                        continue
+                    item = self.scope_pdf_article(item, occurrences)
                 items.append(item)
             return items
 
@@ -2377,6 +2565,8 @@ class RegistryReader:
                             payload = _merge_pdf_parent_payloads(previous, payload)
                         items_by_id[article_id] = payload
                 items = list(items_by_id.values())
+                if allowed_occurrence_ids is not None:
+                    items = [self.scope_pdf_article(item, item["occurrences"]) for item in items]
                 items.sort(key=lambda item: (item["last_seen"] or "", item["article_id"]), reverse=True)
                 self._pdf_article_collection_cache[cache_key] = items
                 return items
@@ -2398,17 +2588,25 @@ class RegistryReader:
                 item = self._pdf_article_payload(connection, row, allowed_occurrence_ids=allowed_occurrence_ids, occurrence_owners=occurrence_owners, public_source_connection=getattr(self, "_snapshot_source_connection", None))
                 if not item["occurrences"]:
                     continue
-                items.append(item)
+                items.append(self.scope_pdf_article(item, item["occurrences"])
+                    if self.public and allowed_occurrence_ids is not None else item)
         items.sort(key=lambda item: (item["last_seen"] or "", item["article_id"]), reverse=True)
         return items
 
     @_direct_public_read
     def pdf_article(self, article_id: str, *, allowed_occurrence_ids: set[str] | None = None) -> dict[str, Any]:
+        article = self._pdf_article(article_id, allowed_occurrence_ids=allowed_occurrence_ids)
+        if self.public and allowed_occurrence_ids is not None:
+            return self.scope_pdf_article(article, article["occurrences"])
+        return self.pdf_article_appearances(article)
+
+    def _pdf_article(self, article_id: str, *, allowed_occurrence_ids: set[str] | None = None) -> dict[str, Any]:
         validate_article_id(article_id)
         if self.static_snapshot:
             item = next((item for item in self.pdf_articles_all(include_linked=True) if item["article_id"] == article_id), None)
             if item is not None and allowed_occurrence_ids is not None:
-                item["occurrences"] = [row for row in item["occurrences"] if row["occurrence_id"] in allowed_occurrence_ids]
+                item = self._pdf_article_with_occurrences(item,
+                    [row for row in item["occurrences"] if row["occurrence_id"] in allowed_occurrence_ids])
             if item is None or not item["occurrences"]:
                 raise RegistryNotFoundError("article not found")
             return item
@@ -2542,7 +2740,7 @@ class RegistryReader:
                 self._restore_approved_calendar_fields(connection, items, approved_documents)
                 if items:
                     items = self.resolve_pdf_meeting_identities(items)
-                items.sort(key=lambda item: (item.get("start_date") or "9999", item.get("name") or "", item.get("occurrence_id") or ""))
+                items.sort(key=_pdf_calendar_sort_key)
                 self._pdf_calendar_collection_cache[cache_key] = items
                 return items
             if not self._has_pdf_intake(connection):
@@ -2616,9 +2814,7 @@ class RegistryReader:
             items = [dict(pdf_meeting_fields(item), **(manual_states.get(item["occurrence_id"]) or latest_checks(connection, "meetings", item))) for item in items]
         if self.public and items:
             items = self.resolve_pdf_meeting_identities(items)
-        items.sort(key=lambda item: (
-            item.get("start_date") or "9999", item.get("name") or "", item.get("occurrence_id") or "",
-        ))
+        items.sort(key=_pdf_calendar_sort_key)
         return items
 
     def _restore_approved_calendar_fields(self, connection, items, approved_documents):
@@ -3063,7 +3259,7 @@ class RegistryReader:
             records = self.static_snapshot.get("meeting_records",[])
             current = [item for item in records if not item.get("metadata_only") and (_calendar_end_date(item) is None or _calendar_end_date(item)>=date.fromisoformat(base_date))]
             items=[dict(item) for item in current if (not verification_status or item.get("verification_status")==verification_status)
-                and (not query or query.casefold() in " ".join(str(item.get(key) or "") for key in ("name","organizer","relevance_reason","raw_date")).casefold())]
+                and (not query or query.casefold() in _meeting_search_text(item))]
             items.sort(key=lambda item:(item.get("start_date") or item.get("deadline_date") or "9999",item.get("name") or ""))
             offset=(page-1)*page_size
             stored = self.static_snapshot.get("meeting_coverage") or {}
@@ -3080,7 +3276,7 @@ class RegistryReader:
                     timezone_name=timezone_name, include_unknown=include_unknown,
                     additional_calendar_items=additional_calendar_items, additional_events=additional_events)
                 selected = [item for item in records if (not verification_status or item.get("verification_status") == verification_status)
-                    and (not query or query.casefold() in " ".join(str(item.get(key) or "") for key in ("name", "organizer", "relevance_reason", "raw_date")).casefold())]
+                    and (not query or query.casefold() in _meeting_search_text(item))]
                 offset = (page - 1) * page_size
                 return {"items": selected[offset:offset + page_size], "pagination": _pagination(page, page_size, len(selected)),
                     "base_date": base_date, "verification_counts": counts, "coverage": coverage}
@@ -3141,8 +3337,7 @@ class RegistryReader:
         self._merge_reviewed_article_activity_items(collected, base_date)
         items = [item for item in collected.values()
             if (not verification_status or item["verification_status"] == verification_status)
-            and (not query or query.casefold() in " ".join(str(item.get(key) or "") for key in
-                ("name", "organizer", "relevance_reason", "raw_date")).casefold())]
+            and (not query or query.casefold() in _meeting_search_text(item))]
         items.sort(key=lambda item: (item.get("start_date") or item.get("deadline_date") or "9999", item.get("name") or ""))
         counts = {status: sum(item.get("verification_status") == status for item in collected.values())
             for status in ("unchecked", "partial", "conflict", "verified")}
@@ -4008,8 +4203,7 @@ class RegistryReader:
             "candidate_sha256": payload["published_candidate_sha256"], "version_id": None}
         if snapshot.get("_publication_reference"):
             payload["record_reference"] = deepcopy(snapshot["_publication_reference"])
-        from .article_dates import content_date_projection
-        payload.update(content_date_projection(payload, date_snapshot))
+        self._project_pdf_content_date(payload, date_snapshot)
         owners=_projected_pdf_occurrence_owners(snapshot)
         mappings={item["occurrence_id"]:owners[item["occurrence_id"]] for item in occurrences if item["occurrence_id"] in owners}
         if mappings:

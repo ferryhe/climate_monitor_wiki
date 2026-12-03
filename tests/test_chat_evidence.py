@@ -2248,6 +2248,36 @@ def test_meeting_type_and_location_filters_are_useful_offline(tmp_path):
     assert "IPCC expert review" not in answer["text"]
 
 
+def test_expert_nomination_and_planned_report_use_distinct_dates_and_labels(tmp_path):
+    from climate_delivery.templates.adapters import _key_date_rows
+    from climate_registry.acceptance import _event_date_evidence
+    from climate_registry.wiki import _meeting_date_text
+
+    chat = owner(tmp_path)
+    nomination = {**meeting("nomination", "Technical task force expert nominations", None),
+        "event_type": "deadline", "deadline_type": "nomination", "deadline_date": "2027-02-28",
+        "start_date": None, "end_date": None, "date_precision": "day",
+        "raw_date": "Nominations should be received by 28 February 2027."}
+    report = {**meeting("report", "Secretariat synthesis report", None),
+        "event_type": "planned_report_availability", "deadline_type": None, "deadline_date": "2027-09-30",
+        "start_date": None, "end_date": None, "date_precision": "day",
+        "raw_date": "The report is to be made available by 30 September 2027."}
+    chat.reader_factory = lambda: MeetingsReader([nomination, report])
+    for record, label in ((nomination, "Expert nomination deadline"), (report, "Planned report availability")):
+        excerpt = _meeting_date_text(record, "")
+        assert f"{label}: {record['deadline_date']}" in excerpt and record["raw_date"] in excerpt
+        assert _event_date_evidence(record, {"excerpt": excerpt}) == ([], [])
+        row, = _key_date_rows(record)
+        assert label in row[1]
+        turn = EvidenceTurn(chat, f"Show {label}", None, [])
+        evidence, = turn.search_knowledge(turn.question, target="meetings")
+        assert evidence["source"]["date"] == record["deadline_date"]
+        assert evidence["source"]["meeting_id"] != ""
+        assert label in evidence["text"] and "Submission deadline:" not in evidence["text"]
+        if record is report:
+            assert "Eligibility" not in evidence["text"]
+
+
 def test_meeting_filters_are_conjunctive_and_disclose_unknown_coverage(tmp_path):
     paris = {**meeting("offline-paris", "Paris conference", "Paris"), "event_type": "conference",
         "organizer": "OECD", "event_timezone": "Europe/Paris", "online_url": None}

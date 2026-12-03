@@ -913,7 +913,7 @@ def _document_catalog_presentation(doc: WikiDocument) -> dict[str, str | None]:
             content_metadata = json.loads(explicit[1])
             parsed = _catalog_date(content_metadata.get("content_date") or "")
             is_registry_article = doc.type == "article" or (doc.corpus == "wiki"
-                and Path(doc.path).name.startswith(("article-", "pdf-article-")))
+                and Path(doc.path).name.startswith(("article-", "pdf-article-", "registry-source-observation-")))
             authoritative_unknown = (is_registry_article and "content_date" in content_metadata
                 and content_metadata["content_date"] is None and content_metadata.get("content_date_basis") == "unknown")
             if authoritative_unknown:
@@ -1007,11 +1007,13 @@ class WikiKnowledgeBase:
         source_dir: Path = DEFAULT_SOURCE_DIR,
         wiki_overlay_dir: Path | None = None,
         *, approved_registry_snapshot: Path | None = None,
+        prepared_wiki_snapshot: tuple[dict[str, str], str] | None = None,
     ) -> None:
         self.wiki_dir = wiki_dir
         self.source_dir = source_dir
         self.wiki_overlay_dir = wiki_overlay_dir
         self.approved_registry_snapshot = approved_registry_snapshot
+        self._prepared_wiki_snapshot = prepared_wiki_snapshot
         self.documents: list[WikiDocument] = []
         self.source_documents: list[WikiDocument] = []
         self.source_documents_by_title: dict[str, WikiDocument] = {}
@@ -1031,7 +1033,14 @@ class WikiKnowledgeBase:
         configured_registry = self.registry_database
         pages, self.public_registry_revision = None, None
         self.public_registry_unavailable = False
-        if configured_registry:
+        if self._prepared_wiki_snapshot is not None:
+            from climate_registry.publication import public_revision
+
+            pages, revision = self._prepared_wiki_snapshot
+            if self.approved_registry_snapshot is None or public_revision(configured_registry) != revision:
+                raise RuntimeError("prepared Wiki knowledge no longer matches its approved Registry snapshot")
+            self.public_registry_revision = revision
+        elif configured_registry:
             from climate_registry.publication import public_wiki_snapshot
             from climate_registry.read_api import RegistryContractError, RegistryUnavailableError
             try:
@@ -1160,7 +1169,7 @@ class WikiKnowledgeBase:
             words=len(_tokens(text)),
             corpus=corpus,
         )
-        if corpus == "wiki" and path.name.startswith(("article-", "pdf-article-")):
+        if corpus == "wiki" and path.name.startswith(("article-", "pdf-article-", "registry-source-observation-")):
             presentation = _document_catalog_presentation(doc)
             if "content_date" in presentation:
                 from climate_registry.article_dates import CONTENT_DATE_FIELDS
@@ -1688,9 +1697,10 @@ class AgenticWikiResponder:
         source_dir: Path = DEFAULT_SOURCE_DIR,
         wiki_overlay_dir: Path | None = None,
         *, approved_registry_snapshot: Path | None = None,
+        prepared_wiki_snapshot: tuple[dict[str, str], str] | None = None,
     ) -> None:
         self.kb = WikiKnowledgeBase(wiki_dir, source_dir, wiki_overlay_dir,
-            approved_registry_snapshot=approved_registry_snapshot)
+            approved_registry_snapshot=approved_registry_snapshot, prepared_wiki_snapshot=prepared_wiki_snapshot)
         self.model = os.getenv("OPENAI_MODEL", "gpt-5.2")
         self.temperature = float(os.getenv("OPENAI_TEMPERATURE", "0.2"))
         self.base_source_url = self._github_blob_base_url()

@@ -856,6 +856,102 @@ preserves the old active generation and does not establish a successful refresh.
 All intake operations share a process-released transaction lock, so a terminated
 writer does not leave an occupied lock that blocks recovery after restart.
 
+#### Receive a locally prepared PDF publication
+
+Generate the approved publication with the normal writer on the local staging
+environment. Match the server's container paths and SQLite writer version. Use
+the existing approved Registry, previous active generation and application
+corpus. Seal the native prepared receipt locally using the exact receiving
+application image and the same source and article metadata mounts.
+The native refresh binds the complete rendered page list and page checksums
+in its projection manifest. The seal command checks those files and exports
+the application's complete approved Chat page mapping from the same frozen
+Registry. Generate a fresh local preparation for an older generation whose
+manifest lacks the native page record.
+
+```bash
+python -m scripts.run_pdf_intake_writer --seal-prepared /staging/seal.json
+```
+
+Use the paths printed by the seal command. `wiki_artifact` and
+`knowledge_artifact` are in the new `/staging/seal.json.artifacts` directory.
+The native preparation and `registry_artifact` stay in place on the source.
+Send the seal and stage the three final artifacts through the existing
+operator access:
+
+- `wiki_artifact` goes to `generations/.incoming-GENERATION`.
+- `registry_artifact` goes to `registry-snapshots/.incoming-GENERATION.sqlite3`.
+- `knowledge_artifact` goes to `registry-snapshots/.incoming-GENERATION.kb-pages.json`.
+
+Complete the upload before running the writer. The receiving directories must
+be controlled by the operator and writer. Pin `SEAL_SHA` from the local command output and
+`ACTIVE_SHA` from the target's previous `active.json` via the operator's
+trusted session. The receipt or an uploaded checksum by itself does not
+authorize adoption.
+
+```bash
+python -m scripts.run_pdf_intake_writer --adopt-prepared /staging/seal.json \
+  --seal-sha256 "$SEAL_SHA" --expected-active-sha256 "$ACTIVE_SHA"
+```
+
+The default validates without publishing. Add `--apply` during coordinated
+maintenance with the normal writer stopped. The same writer locks the intake
+and Registry, verifies the prepared generation against the installed approved
+Registry, renames the three artifacts into place and registers the preparation.
+It uses the normal reload and generation confirmation. On first admission,
+the application checks the declared Chat artifact and its rendering and corpus
+identity. Startup and reload of an already confirmed generation verify the
+same frozen artifact and Registry binding, including after an application
+release or source update. Its pages load into the existing index. Other queued work
+stays queued. The prior receipt is kept verbatim in
+`public-refresh-history/`. The same sealed input can resume an interrupted
+installation or reload. If the application switched before the writer recorded
+its confirmation, the writer verifies the exact installed files and approved
+snapshot before clearing any pending record. A failed verification preserves that
+record and the previous confirmed generation in the receipt. Successful recovery
+keeps the failure receipt in `public-refresh-history/`. If the approved revision
+changed, prepare and seal that revision locally. The writer can archive and withdraw a stale pending
+pointer only when it matches the exact registered offline preparation and the
+expected predecessor is still active or Chat already confirmed that preparation.
+The regular writer reports `awaiting_prepared` after this recovery and retains
+the prior confirmation outcome and last confirmed generation. Before a PDF batch
+is marked ready against an offline generation, the writer verifies the current
+installed files or uses verification completed during the same operation. A
+failed check preserves the original public confirmation as history and prevents
+the batch from being reported ready. Idle writer polling does not rescan the
+files. A conflicting pending pointer blocks adoption and remains available for
+its owner to recover.
+If a recorded offline publication has an invalid or missing active pointer,
+the application refuses startup and reports a reload conflict without replacing
+the loaded generation. Explicit PDF reprocessing also reports that the current
+generation cannot be confirmed. Historical batch records remain available.
+After offline adoption, native Web and PDF changes record their complete Wiki page
+lists and use the same public refresh receipt. Web items with no supported
+publication date keep a null date and empty publication evidence in the manifest. A later intake can report the
+current generation ready after checking the exact approved snapshot and Wiki
+files. An interrupted native switch can reuse that generation. If approval
+advances, the writer can retire a pending record only when it identifies the
+exact superseded preparation in its receipt. If approval later returns to
+the generation still in service, the writer can follow its receipt
+history and recheck that generation's files before marking it ready again.
+If approval returns to the same active generation, the writer can use its
+original registration from the checksum-verified receipt history. It verifies
+the complete installed artifacts against that registration before recording
+confirmation. It can follow intervening native and sealed preparations only
+while each still links to the exact generation that remained active. A
+preparation that fails before registration records its target revision and
+the previous receipt checksum, leaving the generation and pending identity
+with the operation that registered them. An exact retry of the same seal can perform
+the same recovery.
+This entry handles the PDF projection with an empty inherited Web intake manifest
+and closed rollback-mode SQLite files.
+
+Reserve space for the incoming final artifacts and the app's reload workspace.
+The reload still builds its knowledge base under the existing memory limit.
+Older generations without a Chat artifact keep their original load path.
+Only the real reload confirmation and subsequent public Chat verification
+establish a complete sync.
+
 #### PDF author dispatch, status and resume (G9)
 
 The existing `scripts.run_pdf_intake_writer` loop now scans confirmed PDF batches

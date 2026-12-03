@@ -67,6 +67,16 @@ _SOURCE_TIMEZONE_LABEL = re.compile(
     r"(?:ET|EDT|BST|(?:UTC|GMT)(?:[+-](?:0?\d|1[0-4])(?::[0-5]\d)?)?)",
     re.I,
 )
+_SCHEDULE_CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:am|pm))?"
+_SCHEDULE_TIME_RANGE = rf"{_SCHEDULE_CLOCK}\s*[-–—]\s*{_SCHEDULE_CLOCK}"
+_SCHEDULE_TIMEZONE = re.compile(r"GST|[+-](?:(?:0\d|1[0-3])(?::[0-5]\d)?|14(?::00)?)", re.I)
+_SCHEDULE_AUXILIARY_BLOCK = re.compile(
+    r"(?:\[\s*Events\s*\]\(https?://[^)\s]+\)|Share:|"
+    r"(?:-\s+\[Share (?:on|via) [^]]+\]\((?:https?://|mailto:)[^)]+\)\s*)+|"
+    r"Available in|0|\[English\]\(https?://[^)\s]+\)|"
+    r"!\[[^]]*\]\(https?://[^)\s]+\)|Date(?: and time)?:?)",
+    re.I,
+)
 _DATE_ONLY_SEGMENT = re.compile(
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
     r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
@@ -381,6 +391,55 @@ def _bound_evidence_contexts(body: str, evidence: str, name: str) -> list[str]:
     return [context for context, _ in _bound_evidence_occurrences(body, evidence, name)]
 
 
+def _heading_schedule(body: str, evidence: str, name: str) -> re.Match[str] | None:
+    """Match a single date and time slot under the document's primary H1."""
+    date_label = r"(?:Date(?: and time)?:\s*)?"
+    day = r"(?:\d{1,2} [A-Za-z]+|[A-Za-z]+ \d{1,2},) 20\d{2}"
+    if not re.match(date_label + day, evidence, re.I):
+        return None
+    blocks = re.split(r"\r?\n[ \t]*\r?\n", body)
+    schedule = re.compile(
+        rf"^{date_label}(?P<day>{day})\s+\|?\s*(?P<slot>{_SCHEDULE_TIME_RANGE})(?=\s|\||$)"
+        r"(?:\s+(?P<zone>\([^()\s|]+\)|[^()\s|]+)(?=\s|\||$))?",
+        re.I,
+    )
+    primary_seen = False
+    secondary_slot = False
+    for index, block in enumerate(blocks):
+        heading = re.fullmatch(r"(#{1,6})[ \t]+(\S[^\r\n]*)", block.strip())
+        if not heading:
+            continue
+        primary = heading[1] == "#" and not primary_seen
+        primary_seen = primary_seen or heading[1] == "#"
+        title = _text(heading[2], "heading")
+        if not _subject_name_matches(title, name):
+            continue
+        for nearby in blocks[index + 1:index + 9]:
+            compact = " ".join(nearby.split())
+            if _METADATA_DATE.match(compact) or _SCHEDULE_AUXILIARY_BLOCK.fullmatch(compact):
+                continue
+            match = schedule.match(compact)
+            if match and any(prefix.casefold().startswith(evidence.casefold())
+                             for prefix in (compact, compact[match.start("day"):])):
+                if primary and title.casefold() == name.casefold():
+                    return match
+                secondary_slot = True
+            break
+    if secondary_slot:
+        raise ValueError("detached event schedule must match the primary H1")
+    return None
+
+
+def _schedule_day(value: str) -> str:
+    formats = ("%B %d, %Y", "%b %d, %Y") if "," in value else ("%d %B %Y", "%d %b %Y")
+    for fmt in formats:
+        try:
+            return datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            continue
+    raise ValueError("bound event schedule has an invalid calendar date")
+
+
 def _event_date_context(body: str, evidence: str, name: str) -> bool:
     escaped = re.escape(evidence)
     for context in _bound_evidence_contexts(body, evidence, name):
@@ -468,6 +527,16 @@ def _has_cancellation_withdrawal(body: str, evidence: str | None, name: str) -> 
     ))
 
 
+def _legacy_timezone_label(label: str) -> bool:
+    if label == "UTC" or _SOURCE_TIMEZONE_LABEL.fullmatch(label):
+        return True
+    try:
+        ZoneInfo(label)
+    except Exception:
+        return False
+    return True
+
+
 def _timezone_label_in_body(body: str, label: str) -> bool:
     return re.search(
         rf"(?<![A-Za-z0-9_]){re.escape(label)}(?![A-Za-z0-9_+\-])",
@@ -524,13 +593,17 @@ def validate_extraction(value: Any, *, body: str) -> list[dict[str, Any]]:
         date_evidence = _supported_evidence(body, raw["date_evidence"], "date_evidence")
         if (start is not None or end is not None) and date_evidence is None:
             raise ValueError("structured event dates require verbatim date_evidence")
-        if date_evidence and any(
-            not _date_matches_evidence(value, precision, date_evidence)
-            for value in (start, end) if value is not None
-        ):
-            raise ValueError("structured event date is inconsistent with date_evidence")
-        if date_evidence and not _event_date_context(body, date_evidence, name):
-            raise ValueError("publication, fetch, update, report, and deadline dates are not event-date evidence")
+        heading_schedule = _heading_schedule(body, date_evidence, name) if date_evidence else None
+        if heading_schedule:
+            scheduled_day = _schedule_day(heading_schedule["day"])
+            if precision != "day" or start != scheduled_day or end not in (None, scheduled_day):
+                raise ValueError("structured dates must match the single day in the bound event schedule")
+        elif date_evidence:
+            if any(not _date_matches_evidence(value, precision, date_evidence)
+                   for value in (start, end) if value is not None):
+                raise ValueError("structured event date is inconsistent with date_evidence")
+            if not _event_date_context(body, date_evidence, name):
+                raise ValueError("publication, fetch, update, report, and deadline dates are not event-date evidence")
         deadline_type = raw["deadline_type"]
         if deadline_type is not None and deadline_type not in DEADLINE_TYPES:
             raise ValueError("deadline_type is unsupported")
@@ -556,7 +629,20 @@ def validate_extraction(value: Any, *, body: str) -> list[dict[str, Any]]:
         if event_type == "retrospective" and status != "retrospective":
             raise ValueError("retrospective type requires retrospective status")
         raw_time = _text(raw["raw_time_text"], "raw_time_text", optional=True)
-        if raw_time is not None and raw_time.casefold() not in body.casefold():
+        schedule_zone = None
+        if heading_schedule:
+            slot = heading_schedule["slot"]
+            zone_token = heading_schedule["zone"]
+            allowed_times = {slot.casefold()}
+            if zone_token:
+                label = zone_token.removeprefix("(").removesuffix(")")
+                if (_SCHEDULE_TIMEZONE.fullmatch(label)
+                        or (label.isupper() or "/" in label) and _legacy_timezone_label(label)):
+                    schedule_zone = label
+                    allowed_times.add(f"{slot} {zone_token}".casefold())
+            if raw_time is None or raw_time.casefold() not in allowed_times:
+                raise ValueError("raw_time_text must match the full bound event time slot")
+        elif raw_time is not None and raw_time.casefold() not in body.casefold():
             raise ValueError("raw_time_text is not present in the bound article body")
         if event_type != "retrospective" and _RETROSPECTIVE.search(" ".join(filter(None, [name, raw_time, date_evidence]))):
             raise ValueError("minutes, recordings, recaps, and proceedings must be retrospective")
@@ -568,14 +654,13 @@ def validate_extraction(value: Any, *, body: str) -> list[dict[str, Any]]:
         if status_evidence and not _status_context(body, status_evidence, status, name):
             raise ValueError("status_evidence does not support the candidate status")
         event_timezone = _text(raw["timezone"], "timezone", optional=True)
-        if event_timezone:
-            try:
-                timezone.utc if event_timezone == "UTC" else ZoneInfo(event_timezone)
-            except Exception as exc:
-                if _SOURCE_TIMEZONE_LABEL.fullmatch(event_timezone) is None:
-                    raise ValueError(
-                        "timezone must be a valid IANA timezone or supported source label"
-                    ) from exc
+        if heading_schedule:
+            if (event_timezone or "").casefold() != (schedule_zone or "").casefold():
+                raise ValueError("timezone must match the label at the end of the bound event time slot")
+            event_timezone = schedule_zone
+        elif event_timezone:
+            if not _legacy_timezone_label(event_timezone):
+                raise ValueError("timezone must be a valid IANA timezone or supported source label")
             if not _timezone_label_in_body(body, event_timezone):
                 raise ValueError("timezone is not present in the bound article body")
         online_url = _text(raw["online_url"], "online_url", optional=True)
@@ -614,8 +699,9 @@ def validate_extraction(value: Any, *, body: str) -> list[dict[str, Any]]:
                 body, date_evidence, name,
             ),
             "_single_day_supported": _single_day_evidence(
-                start, precision, end, date_evidence,
-                _bound_evidence_contexts(body, date_evidence, name) if date_evidence else [],
+                start, precision, end, heading_schedule["day"] if heading_schedule else date_evidence,
+                ([heading_schedule[0]] if heading_schedule else
+                 _bound_evidence_contexts(body, date_evidence, name) if date_evidence else []),
             ),
         })
     return result
