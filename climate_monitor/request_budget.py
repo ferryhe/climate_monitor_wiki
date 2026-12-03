@@ -28,6 +28,10 @@ SEARCH_IDENTITY_TAG = "climate_trusted_search_identity_v1"
 CANDIDATE_HANDLE_TAG = "climate_trusted_candidate_handles_v1"
 
 
+def exact_article_url(binding):
+    return ((binding.get("definition") or {}).get("parameters") or {}).get("exact_article_url")
+
+
 def candidate_handle_protocol(binding):
     return binding.get("agent_protocol") == {
         "version": AGENT_PROTOCOL_VERSION,
@@ -132,6 +136,9 @@ class RequestBudget:
         if "acquisition_kind" in binding:
             identity_fields.update(acquisition_kind=binding["acquisition_kind"],
                 activation_policy=binding["activation_policy"], rotation=binding.get("rotation"))
+        self.exact_article_url = exact_article_url(binding)
+        if self.exact_article_url:
+            identity_fields["exact_article_url"] = self.exact_article_url
         self.identity = digest(identity_fields)
         self.limits = dict(binding["budgets"])
         self.provider_native_search = provider_native_unbounded_search(binding)
@@ -897,6 +904,10 @@ def hook_decision(budget, payload):
     call, session = extra.get("tool_call_id"), payload.get("session_id")
     valid_identity = all(isinstance(value, str) and value.strip() for value in (session, call))
     call_id = f"{budget.attempt}:{session.strip()}:{call.strip()}" if valid_identity else None
+    if tool != "web_search" and budget.exact_article_url:
+        reason = "exact article task allows only native web_search"
+        budget.note("precheck", url, reason, tool=recorded_tool, call_id=call_id)
+        return {"action": "block", "message": reason}
     if tool in {"climate_stage_candidate", "climate_finalize_candidate"}:
         if budget.candidate_handles and valid_identity:
             return {}

@@ -317,9 +317,10 @@ def validate_task_definition(value: Mapping[str, Any]) -> dict[str, Any]:
     params = value.get("parameters")
     if not isinstance(params, Mapping):
         raise ValueError("parameters must be an object")
-    parameter_fields = {"report_date", "timezone", "source_keys", "date_policy", "budgets", "provider", "model"}
-    if not parameter_fields - {"provider", "model"} <= set(params) <= parameter_fields:
-        raise ValueError(f"parameters fields must be {sorted(parameter_fields - {'provider', 'model'})} with optional provider/model")
+    parameter_fields = {"report_date", "timezone", "source_keys", "date_policy", "budgets"}
+    optional = {"provider", "model", "exact_article_url"}
+    if not parameter_fields <= set(params) <= parameter_fields | optional:
+        raise ValueError(f"parameters fields must be {sorted(parameter_fields)} with optional {sorted(optional)}")
     report_date_value = str(params.get("report_date", ""))
     if report_date_value != "auto":
         try:
@@ -338,10 +339,17 @@ def validate_task_definition(value: Mapping[str, Any]) -> dict[str, Any]:
     if len(set(normalized_keys)) != len(normalized_keys):
         raise ValueError("source_keys must not contain duplicates")
     from climate_monitor.config import load_sources
-    inventory = {source.key for source in load_sources(SOURCE_INVENTORY_PATH)}
-    unknown = sorted(set(normalized_keys) - inventory)
+    inventory = {source.key: source for source in load_sources(SOURCE_INVENTORY_PATH)}
+    unknown = sorted(set(normalized_keys) - inventory.keys())
     if unknown:
         raise ValueError(f"source_keys are not in the configured source inventory: {unknown}")
+    exact_article_url = params.get("exact_article_url")
+    if "exact_article_url" in params and (
+        not isinstance(exact_article_url, str) or not exact_article_url.startswith("https://")
+        or "?" in exact_article_url or "#" in exact_article_url
+        or len(normalized_keys) != 1 or inventory[normalized_keys[0]].url != exact_article_url
+    ):
+        raise ValueError("exact_article_url must be the single configured HTTPS source URL with no query or fragment")
     budgets = params.get("budgets")
     budget_fields = {"search_attempts", "search_results", "fetch_attempts", "retries_per_item", "runtime_seconds"}
     if not isinstance(budgets, Mapping) or set(budgets) != budget_fields:
@@ -443,6 +451,7 @@ def validate_task_definition(value: Mapping[str, Any]) -> dict[str, Any]:
             "budgets": normalized_budgets,
             **({"provider": provider} if "provider" in params else {}),
             **({"model": model} if "model" in params else {}),
+            **({"exact_article_url": exact_article_url} if "exact_article_url" in params else {}),
         },
         "runtime": {"run_root": str(run_root)},
         "taxonomy": {key: str(taxonomy[key]).strip() for key in ("schema_version", "path", "version")},
@@ -754,6 +763,8 @@ def build_task_binding(
         raw_definition["parameters"].pop(key, None)
         normalized["parameters"].pop(key, None)
     execution_definition = raw_definition if definition_sha256 is not None else normalized
+    if normalized["parameters"].get("exact_article_url") and acquisition_kind != "weekly_search":
+        raise ValueError("exact_article_url is available only for weekly_search")
     from climate_registry.publication import resolve_database
     configured_database = _canonical_regular_file(resolve_database(), "registry database")
     connection = sqlite3.connect(f"{configured_database.as_uri()}?mode=ro", uri=True)
@@ -775,12 +786,16 @@ def build_task_binding(
     run_root = Path(normalized["runtime"]["run_root"])
     from climate_monitor.config import load_site_scopes
     from climate_monitor.models import MonitorSource
-    from climate_monitor.web_listening_adapter import gateway_configuration
+    from climate_monitor.web_listening_adapter import _url_allowed, gateway_configuration
 
     source_inventory = _source_inventory(parameters["source_keys"])
     scopes = {scope.source_key: scope for scope in load_site_scopes(
         REPOSITORY_ROOT / "monitoring" / "site_scopes.yaml"
     ) if scope.source_key in parameters["source_keys"]}
+    if target := parameters.get("exact_article_url"):
+        scope = scopes.get(parameters["source_keys"][0])
+        if scope is None or not _url_allowed(target, scope):
+            raise ValueError("exact_article_url must belong to its reviewed site scope")
     scope_records = [asdict(scopes[key]) for key in parameters["source_keys"] if key in scopes]
     scope_inventory = {
         "records": scope_records,

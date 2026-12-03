@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -18,9 +18,9 @@ from urllib.parse import urljoin, urlsplit
 from climate_delivery.io import transaction_lock
 from climate_monitor.meeting_fields import MEETING_FIELDS
 from .acquisition_review import digest, timestamp
-from .errors import RegistryInputError
+from .errors import RegistryBuildError, RegistryInputError, RegistryLockError
 from .information_checks import KINDS, _json, _sha
-from .persistent import _backup_connection, _backup_name, _exclusive_database_lock
+from .persistent import _backup_connection, _backup_name, _exclusive_database_lock, _file_sha256, _sqlite_sidecars
 from .publication import _identity_aliases, canonical_entity, require_publication_migration, resolve_database, snapshot_entity, stage_snapshot
 
 CHECK_VERSION = "owner-agent-information-check.v1"
@@ -1011,12 +1011,25 @@ def validate_manifest(manifest, *, require_current_taxonomy=True, strict_date_ty
             raise ValueError("source capture is later than its check")
 
 
+def _owner_database_fingerprint(database):
+    if sidecars := _sqlite_sidecars(database):
+        raise RegistryInputError(
+            "registry has SQLite sidecar files; reconcile before taking an exact SHA-256: "
+            + ", ".join(path.name for path in sidecars)
+        )
+    return _file_sha256(database)
+
+
 @contextmanager
-def _transaction(database, queue_dir, apply):
+def _transaction(database, queue_dir, apply, *, expected_database_sha256=None, receipt=None):
     """Use the same intake-writer ownership as projection activation."""
-    from contextlib import nullcontext
-    with (transaction_lock(Path(queue_dir), "intake-writer") if apply else nullcontext()):
-        with (_exclusive_database_lock(database) if apply else nullcontext()):
+    committing = False
+    try:
+        with (transaction_lock(Path(queue_dir), "intake-writer") if apply else nullcontext()), (
+            _exclusive_database_lock(database) if apply else nullcontext()
+        ):
+            if expected_database_sha256 is not None and _owner_database_fingerprint(database) != expected_database_sha256:
+                raise RegistryLockError("registry does not match the expected SHA-256 for owner ingest")
             with closing(sqlite3.connect(database if apply else f"{database.as_uri()}?mode=ro", uri=not apply)) as connection:
                 connection.row_factory = sqlite3.Row
                 connection.execute("PRAGMA foreign_keys=ON")
@@ -1027,6 +1040,16 @@ def _transaction(database, queue_dir, apply):
                     if apply:
                         from .display import refresh_display
                         refresh_display(connection)
+                        committing = True
+            if expected_database_sha256 is not None:
+                receipt["committed_database_sha256"] = _owner_database_fingerprint(database)
+    except Exception as exc:
+        if expected_database_sha256 is not None and committing:
+            raise RegistryBuildError(
+                "owner ingest may have committed; verify its exact runs, attempts and latest candidates "
+                f"before retrying: {exc}"
+            ) from exc
+        raise
 
 
 def _backup(connection, database, backup_dir):
@@ -1142,7 +1165,7 @@ def prepare_owner_checks(database, manifests, *, root):
         "execution": "not_dispatched"}
 
 
-def ingest_owner_check(database, manifest, *, queue_dir, backup_dir=None, apply=False):
+def ingest_owner_check(database, manifest, *, queue_dir, backup_dir=None, apply=False, expected_database_sha256=None):
     """One object or a bounded list: preflight all, one backup, atomic writes."""
     try:
         database = resolve_database(database)
@@ -1162,15 +1185,25 @@ def ingest_owner_check(database, manifest, *, queue_dir, backup_dir=None, apply=
             keys.add(key)
         if apply and backup_dir is None:
             raise ValueError("apply requires a backup directory")
-        with _transaction(database, queue_dir, apply) as connection:
+        if expected_database_sha256 is not None:
+            if not apply:
+                raise ValueError("expected database SHA-256 requires apply")
+            if not isinstance(expected_database_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_database_sha256):
+                raise ValueError("expected database SHA-256 must contain 64 lowercase hex digits")
+        receipt = {}
+        with _transaction(database, queue_dir, apply,
+                          expected_database_sha256=expected_database_sha256, receipt=receipt) as connection:
             results = [_ingest_one(connection, database, item, False) for item in manifests]
             backup = None
             if apply and any(item["status"] != "no-op" for item in results):
                 backup = _backup(connection, database, backup_dir)
                 results = [_ingest_one(connection, database, item, True) for item in manifests]
             if isinstance(manifest, list):
-                return {"status": "staged" if apply else "dry_run", "results": results, "backup_path": backup}
-            return {**results[0], "backup_path": backup}
+                receipt.update(status="staged" if apply else "dry_run", results=results)
+            else:
+                receipt.update(results[0])
+            receipt["backup_path"] = backup
+        return receipt
     except (ValueError, KeyError, TypeError, UnicodeError) as exc:
         raise RegistryInputError(str(exc)) from exc
 

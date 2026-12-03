@@ -95,6 +95,15 @@ Canonical identities must be unique in an ingest batch. Dry runs make no backup
 or business write. Results return the exact `backup_path`; retain/verify it using
 the existing operational backup policy. Use the real intake queue directory.
 
+For an apply bound to a reviewed SQLite file, pass
+`--expected-database-sha256 SHA` with the file's lowercase SHA-256. Ingest
+rejects a mismatch or SQLite sidecar files before opening its write transaction.
+The native receipt includes `committed_database_sha256`, measured after commit
+and connection close while both writer locks are still held. If ingest reports
+that the transaction may have committed, or the process is interrupted without
+a receipt, inspect the exact owner runs, attempts and latest candidates before
+retrying.
+
 ```sh
 python -m climate_registry ingest-owner-check --database /data/registry.sqlite3 --queue-dir /data/intake --input checks.json
 python -m climate_registry ingest-owner-check --database /data/registry.sqlite3 --queue-dir /data/intake --input checks.json --backup-dir /data/backups --apply
