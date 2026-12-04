@@ -870,6 +870,14 @@ def _approve(connection, sha, receipt, *, status="pass", information_groups=None
         validate_publication(connection, snapshot, receipt)
         return _record_approval(connection, row, sha, status, receipt)
     if status in {"pass", "accepted_legacy"}:
+        if snapshot["entity_kind"] == "meeting" and any(
+                json.loads(attempt["packet_json"]).get("schedule_review_required")
+                for attempt in snapshot["tables"].get("meeting_check_attempts", [])):
+            from .owner_checks import review_bindings, validate_review
+            if any(binding.get("schedule_review_required") for binding in review_bindings(snapshot)):
+                if status != "pass":
+                    raise ValueError("a source schedule proposal requires exact independent review")
+                validate_review(snapshot, receipt)
         if status == "accepted_legacy" and snapshot.get("enrichment_scope") and "publication_date_only" not in snapshot:
             raise ValueError("new enrichment scope requires a new exact review, not legacy acceptance")
         from .owner_dates import active_manual_dates, applicable_manual_dates

@@ -29,6 +29,7 @@ PLAN_VERSION = "owner-agent-information-plan.v1"
 REVIEW_VERSION = "owner-agent-information-review.v1"
 EDITORIAL_REVIEW_VERSION = "owner-agent-information-review.v2"
 EDITORIAL_BASIS = "source_capture_editorial_classification"
+SCHEDULE_REVIEW_BASIS = "same_event_published_schedule"
 
 
 def _nonempty(value):
@@ -735,6 +736,81 @@ def _pdf_key_date_fields(fields, evidence, text, *, linked_version=None, deadlin
     return normalized
 
 
+def _native_meeting_schedule_evidence(target, fields, evidence, capture):
+    from climate_monitor.meetings import _heading_schedule, _schedule_day, _schedule_timezone
+
+    binding = target.get("source_binding")
+    text = capture["text"]
+    name = fields.get("name")
+    day = fields.get("start_date")
+    time = fields.get("raw_time_text")
+    location = fields.get("location")
+    date_proof = evidence.get("start_date")
+    time_proof = evidence.get("raw_time_text")
+    location_proof = evidence.get("location")
+    type_proof = evidence.get("event_type")
+    status_proof = evidence.get("status")
+    if (not all(isinstance(value, dict) for value in (binding, date_proof, time_proof, location_proof, type_proof, status_proof))
+            or binding.get("content_sha256") != capture["sha256"]
+            or binding.get("source_url") != capture["final_url"]
+            or name != target["fields"].get("name") or day != target["fields"].get("start_date")
+            or fields.get("date_precision") != "day" or not all(map(_nonempty, (name, day, time, location)))):
+        return False
+    date_excerpt, time_excerpt, location_excerpt = (proof.get("excerpt") for proof in (date_proof, time_proof, location_proof))
+    if not all(map(_nonempty, (date_excerpt, time_excerpt, location_excerpt))) or time not in time_excerpt:
+        return False
+    context = type_proof.get("record_context")
+    excerpts = type_proof.get("excerpt"), status_proof.get("excerpt")
+    heading = re.search(r"(?m)^#[ \t]+[^\r\n]+", text)
+    if (not heading or not _nonempty(context) or context != status_proof.get("record_context")
+            or not text.startswith(context, heading.start()) or not all(map(_nonempty, excerpts))):
+        return False
+    schedule = _heading_schedule(context, date_excerpt, name)
+    if not schedule or _schedule_day(schedule["day"]) != day:
+        return False
+    slot = schedule["slot"]
+    if " ".join(time.split()) not in {slot, f"{slot} {schedule['zone']}"}:
+        return False
+
+    section = re.split(r"(?m)^#{1,6}[ \t]+", context[heading.end() - heading.start():], maxsplit=1)[0]
+    paragraphs = re.split(r"\r?\n[ \t]*\r?\n", section)
+    schedule_blocks = [index for index, block in enumerate(paragraphs)
+                       if " ".join(block.split()) == schedule.string and time_excerpt in block]
+    if len(schedule_blocks) != 1:
+        return False
+    schedule_index = schedule_blocks[0]
+    schedule_body = paragraphs[schedule_index]
+    if "raw_date" in fields:
+        raw_date = fields["raw_date"]
+        raw_proof = evidence.get("raw_date")
+        raw_excerpt = raw_proof.get("excerpt") if isinstance(raw_proof, dict) else None
+        if (not _nonempty(raw_date) or not _nonempty(raw_excerpt) or raw_date not in raw_excerpt
+                or raw_excerpt not in schedule_body or schedule["day"] not in " ".join(raw_date.split())):
+            return False
+    timezone = _schedule_timezone(schedule["zone"])
+    if fields.get("event_timezone") != timezone:
+        return False
+    if timezone:
+        zone_proof = evidence.get("event_timezone")
+        zone_excerpt = zone_proof.get("excerpt") if isinstance(zone_proof, dict) else None
+        if not _nonempty(zone_excerpt) or zone_excerpt not in schedule_body:
+            return False
+    after_schedule = paragraphs[schedule_index + 1:]
+    columns = schedule.string[schedule.end("slot"):].count("|")
+    if columns == 1:
+        venue = schedule_body.rsplit("|", 1)[1].strip()
+    elif columns == 0 and len(after_schedule) >= 2 and re.fullmatch(r"Location:?", after_schedule[0].strip(), re.I):
+        venue = after_schedule[1].strip()
+        after_schedule = after_schedule[2:]
+    else:
+        return False
+    if not venue or location not in {venue, venue.splitlines()[0]} or location_excerpt not in venue:
+        return False
+
+    # The independent review assesses the meaning and any conflict in the complete capture.
+    return all(any(excerpt in paragraph for paragraph in after_schedule) for excerpt in excerpts)
+
+
 def validate_observation(target, entry, *, publication_date_only=False, date_fields_only=False, activity_dates_only=False, strict_date_types=False, strict_ranges=False):
 
     """Validate actual archived UTF-8 tool output and literal public field scope.
@@ -854,6 +930,15 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
     calendar_action_labels = {"name", "event_type", "deadline_type"} if calendar_action else set()
     pdf_key_date = kind == "meetings" and target["entity_kind"] == "pdf_meeting" and (
         fields.get("event_type") == "effective_date" or fields.get("deadline_type") == "submission")
+    review_schedule = "schedule_review" in entry
+    if review_schedule:
+        proposal = entry["schedule_review"]
+        if (target["entity_kind"] != "meeting" or kind != "meetings"
+                or fields.get("event_type") != "meeting" or fields.get("status") != "scheduled"
+                or not isinstance(proposal, dict) or set(proposal) != {"basis", "reason"}
+                or proposal["basis"] != SCHEDULE_REVIEW_BASIS or not _nonempty(proposal["reason"])
+                or not _native_meeting_schedule_evidence(target, fields, evidence, capture)):
+            raise ValueError("schedule review needs the exact native event, source and published schedule")
     for key, value in fields.items():
         proof = evidence[key]
         if not isinstance(proof, dict):
@@ -916,6 +1001,8 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
                 raise ValueError("public summary needs complete semantic support for independent review")
         elif key in calendar_action_labels or pdf_key_date and key in {"event_type", "deadline_type"}:
             continue
+        elif review_schedule and key in {"event_type", "status"}:
+            continue
         elif not _nonempty(value) or value.casefold() not in excerpt.casefold():
             raise ValueError("public text must be an exact source excerpt: " + key)
     deadline_derivation = _pdf_cma_deadline_derivation(target, entry, fields, evidence) if relative_deadline else None
@@ -949,6 +1036,9 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
         raise ValueError("excluded original fields must be complete and exact")
     if deadline_derivation:
         fields = {**fields, "deadline_derivation": deadline_derivation}
+    if review_schedule:
+        return {"public_fields": fields, "original_verification_status": original, "excluded_fields": excluded,
+            "verification_status": "unchecked", "schedule_review_required": True}
     return {"public_fields": fields, "original_verification_status": original, "excluded_fields": excluded,
         "verification_status": "verified" if fields else "conflict" if original == "conflict" else "unchecked"}
 
@@ -1253,6 +1343,7 @@ def owner_packet(snapshot, target, row, packet):
 
 def public_owner_verification(snapshot, target, row, packet, reviews, *, legacy_date_projection=False):
     outcome = owner_packet(snapshot, target, row, packet)
+    schedule_review_required = outcome.pop("schedule_review_required", False)
     candidate = snapshot.get("_approved_candidate_sha256") or digest(snapshot)
     capture = packet["owner_observation"]["capture"]
     version = packet["schema_version"]
@@ -1276,7 +1367,7 @@ def public_owner_verification(snapshot, target, row, packet, reviews, *, legacy_
             "source_url": target["source_url"], "date_kind": "publication_date"}
     from .enrichment_contract import reviewed_content_receipt
     content_review = reviewed_content_receipt(snapshot, reviews)
-    if content_review is not None:
+    if content_review is not None and not schedule_review_required:
         if outcome["verification_status"] != "verified":
             return "owner_public_scope_unsupported", None
         source_reviewer = content_review.get("source_reviewer", content_review["reviewer"])
@@ -1296,9 +1387,11 @@ def public_owner_verification(snapshot, target, row, packet, reviews, *, legacy_
         if (receipt.get("schema_version") in accepted_versions and review.get("status") == "pass" and review.get("candidate_sha256") == candidate
                 and review.get("review_id") == digest([candidate, "pass", receipt])):
             validate_review(snapshot, receipt)
-            if outcome["verification_status"] != "verified":
+            if outcome["verification_status"] != "verified" and not schedule_review_required:
                 return "owner_public_scope_unsupported", None
             verified = {**verification, "reviewer": receipt["actor"], "review_id": review["review_id"]}
+            if schedule_review_required:
+                verified["verification_status"] = "verified"
             if legacy_date_projection and "publication_date_evidence" in verified:
                 # Historical occurrence_json hashes include this nested insertion order.
                 proof = verified.pop("publication_date_evidence")
@@ -1330,6 +1423,8 @@ def review_bindings(snapshot):
                 raise ValueError("owner sources disagree on the public or editorial scope of one observation")
         binding = {"attempt_id": row["attempt_id"], "packet_sha256": row["packet_sha256"], "capture_sha256": packet["owner_observation"]["capture"]["sha256"],
             "public_fields_sha256": digest(packet["public_fields"]), "actor": packet["actor"]}
+        if outcome.get("schedule_review_required"):
+            binding["schedule_review_required"] = True
         if packet["schema_version"] == EDITORIAL_CHECK_VERSION:
             binding.update(check_schema_version=EDITORIAL_CHECK_VERSION,
                 editorial_metadata_sha256=packet["editorial_metadata_sha256"])
@@ -1382,6 +1477,8 @@ def owner_review_template(database, candidate_sha256):
         "reviewed_at": "", "decision": "", "reason": ""}
     if version == EDITORIAL_REVIEW_VERSION:
         result["review_scope"] = "source_fields_and_article_editorial_metadata"
+    if attempts := [binding["attempt_id"] for binding in bindings if binding.get("schedule_review_required")]:
+        result["schedule_reviews"] = {attempt: {"same_event": "", "schedule_supported": "", "reason": ""} for attempt in attempts}
     result["enrichment_contract"] = contract
     return result
 
@@ -1415,6 +1512,14 @@ def validate_review(snapshot, receipt):
         raise ValueError("owner independent review references and reason are required")
     if not bindings or receipt.get("source_checks") != bindings or any(receipt["actor"][key] == binding["actor"][key] for binding in bindings for key in ("id", "task_id")):
         raise ValueError("independent reviewer and exact evidence bindings are required")
+    schedule_attempts = {binding["attempt_id"] for binding in bindings if binding.get("schedule_review_required")}
+    if schedule_attempts:
+        judgments = receipt.get("schedule_reviews")
+        if (not isinstance(judgments, dict) or set(judgments) != schedule_attempts
+                or any(not isinstance(judgment, dict) or set(judgment) != {"same_event", "schedule_supported", "reason"}
+                    or judgment["same_event"] != "confirmed" or judgment["schedule_supported"] != "confirmed"
+                    or not _nonempty(judgment["reason"]) for judgment in judgments.values())):
+            raise ValueError("independent review must confirm the same event and its supported published schedule")
     if any(timestamp(receipt["reviewed_at"]) < timestamp(row["checked_at"]) for prefix in ("article", "meeting")
             for row in snapshot["tables"].get(prefix + "_check_attempts", []) if row["attempt_id"] in {item["attempt_id"] for item in bindings}):
         raise ValueError("independent review predates its source check")

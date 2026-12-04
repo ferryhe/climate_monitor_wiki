@@ -1904,6 +1904,160 @@ def test_owner_scope_does_not_normalize_excluded_time_or_fill_from_another_copy(
         assert len(merged) == 1 and not merged[0].get("location")
 
 
+@pytest.mark.parametrize("change", [
+    "bound", "bound_zone", "bound_raw_date", "missing_zone", "publication_as_raw_date", "raw_date_proof_outside_slot",
+    "no_marker", "missing_capture_bytes", "different_capture",
+    "different_final_url", "other_kind", "different_heading", "no_location",
+    "different_event_zone", "different_event_same_zone", "artificial_excerpt",
+    "other_section", "unbound_time",
+])
+def test_native_schedule_proposal_only_checks_structural_evidence(change):
+    from climate_registry.owner_checks import SCHEDULE_REVIEW_BASIS, validate_observation
+
+    url = "https://example.test/activity"
+    name = "Financing Adaptation Investment"
+    day, clock, place = "10 December 2027", "8:30 - 9:45", "Room 2"
+    announcement = "Our panel will explore financing adaptation investment."
+    heading = "Other Event" if change == "different_heading" else name
+    zone = " +03" if change in {"bound_zone", "missing_zone", "different_event_same_zone"} else ""
+    venue = f" | {place}" if change != "no_location" else ""
+    published = "10th of November 2027" if change == "publication_as_raw_date" else day
+    metadata = f"\n\nPublished on {published}" if change in {"publication_as_raw_date", "raw_date_proof_outside_slot"} else ""
+    body = f"# {heading}{metadata}\n\n{day} | {clock}{zone}{venue}"
+    if change == "other_section":
+        body += "\n\n## Related activities"
+    body += f"\n\n{announcement}"
+    context = body
+    if change == "different_heading":
+        body += f"\n\n{name}"
+    if change in {"different_event_zone", "different_event_same_zone", "unbound_time"}:
+        body += "\n\n## Related activities\n\nThe reception begins at 17:00 +03."
+    raw = body.encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    target = {"check_kind": "meetings", "entity_kind": "pdf_meeting" if change == "other_kind" else "meeting",
+        "source_url": url, "source_binding": {"source_url": url,
+            "content_sha256": "0" * 64 if change == "different_capture" else sha},
+        "fields": {"name": name, "start_date": "2027-12-10"}}
+    fields = {**target["fields"], "raw_time_text": "17:00" if change == "unbound_time" else clock,
+        "date_precision": "day", "event_type": "meeting", "status": "scheduled"}
+    if change != "no_location":
+        fields["location"] = place
+    quotes = {**fields, "start_date": day, "date_precision": day,
+        "event_type": "An invented statement" if change == "artificial_excerpt" else announcement, "status": announcement}
+    if change in {"bound_zone", "different_event_zone", "different_event_same_zone"}:
+        fields["event_timezone"] = "+03"
+        quotes["event_timezone"] = "+03" if change == "bound_zone" else "17:00 +03"
+    if change in {"bound_raw_date", "publication_as_raw_date", "raw_date_proof_outside_slot"}:
+        fields["raw_date"] = published
+        quotes["raw_date"] = f"Published on {published}" if change == "raw_date_proof_outside_slot" else published
+    entry = {"target": target, "capture": {"text": body, "title": name, "tool": "fixture",
+            "captured_at": "2027-12-01T00:00:00Z", "requested_url": url,
+            "final_url": f"{url}/other" if change == "different_final_url" else url,
+            "sha256": sha, "bytes_base64": base64.b64encode(b"modified" if change == "missing_capture_bytes" else raw).decode()},
+        "public_fields": fields, "field_evidence": {key: {"value": value, "excerpt": quotes[key],
+            "record_context": context} for key, value in fields.items()},
+        "access_status": "accessible", "excluded_fields": [],
+        "original_comparisons": {key: {"status": "supported"} for key in target["fields"]}}
+    if change != "no_marker":
+        entry["schedule_review"] = {"basis": SCHEDULE_REVIEW_BASIS, "reason": "Exact official activity section."}
+    if change in {"bound", "bound_zone", "bound_raw_date"}:
+        staged = validate_observation(target, entry)
+        assert staged["public_fields"] == fields
+        assert staged["verification_status"] == "unchecked" and staged["schedule_review_required"] is True
+    else:
+        with pytest.raises(ValueError, match="exact native event|captured bytes|exact source excerpt"):
+            validate_observation(target, entry)
+
+
+@pytest.mark.skipif(__import__('os').name == 'nt', reason='Existing native meeting fixture imports POSIX API management')
+@pytest.mark.parametrize(("announcement", "later_notice", "same_event", "schedule_supported"), [
+    ("Our panel will explore financing adaptation.", "## Related activities\n\nThe other workshop has been cancelled.",
+        "confirmed", "confirmed"),
+    ("Our panel will explore financing adaptation.", "This event has moved to June 11, 2027.",
+        "confirmed", "conflict"),
+    ("Our panel will explore financing adaptation.", "The event has moved to Room 3.",
+        "confirmed", "conflict"),
+    ("Our panel will explore financing adaptation.", "This event will no longer be taking place.",
+        "confirmed", "conflict"),
+    ("This event will showcase results of the earlier Financing Adaptation Investment session.", "",
+        "conflict", "unresolved"),
+    ("More details will be provided.", "", "unresolved", "unresolved"),
+])
+def test_native_schedule_needs_exact_independent_decisions(tmp_path, announcement, later_notice, same_event, schedule_supported):
+    from climate_monitor.meetings import process_batch
+    from climate_registry.owner_checks import SCHEDULE_REVIEW_BASIS, prepare_owner_checks
+    from climate_registry.publication import _approve, migrate_publication
+    from test_issue136_meetings import _database as native_database, _candidate
+
+    name = "Financing Adaptation Investment"
+    day, clock, room = "10 June 2027", "8:30 - 9:45", "Room 2"
+    context = f"# {name}\n\n{day} | {clock} | {room}\n\n{announcement}"
+    body = context + (f"\n\n{later_notice}" if later_notice else "")
+    database = native_database(tmp_path, [body])
+    migrate_publication(database, tmp_path / "backups", apply=True)
+    candidate = _candidate(name=name, event_type="meeting", date_evidence=day, location=room,
+        organizer=None, raw_time_text=clock, end_date=None, online_url=None,
+        deadline_type=None, deadline_date=None, deadline_evidence=None)
+    result = process_batch(database, "batch", prompt_text="fixture", prompt_version="v1", provider="fixture",
+        model="fixture", extractor=lambda request: {"events": [candidate]})
+    assert result["status"] == "succeeded", result
+    with sqlite3.connect(database) as db:
+        event, source = db.execute("SELECT event_id,event_source_id FROM climate_event_sources").fetchone()
+    fields = {"name": name, "event_type": "meeting", "status": "scheduled", "raw_date": day,
+        "start_date": "2027-06-10", "date_precision": "day", "raw_time_text": clock, "location": room}
+    manifest = _manifest(database, kind="meeting", identity=event, occurrence=source, fields=fields, body=body)
+    entry = manifest["observations"][0]
+    entry["schedule_review"] = {"basis": SCHEDULE_REVIEW_BASIS, "reason": "The retained official activity page lists this slot."}
+    for key in ("event_type", "status"):
+        entry["field_evidence"][key].update(excerpt=announcement, record_context=context)
+    for key in ("start_date", "date_precision"):
+        entry["field_evidence"][key]["excerpt"] = day
+    root = tmp_path / "runs"
+    assert prepare_owner_checks(database, [manifest], root=root)["ready"] == [manifest]
+    staged = _ingest(database, tmp_path, manifest)["candidate_sha256"]
+    review = owner_review_template(database, staged)
+    review.update(actor={"id": "independent-reviewer", "task_id": "independent-review-task"},
+        authorization_reference="owner authorization", audit_reference="independent source assessment",
+        reviewed_at="2026-10-15T23:01:00Z", decision="pass", reason="Reviewed exact proposal.")
+    decisions = next(iter(review["schedule_reviews"].values()))
+    params = {"queue_dir": tmp_path / "queue", "lifecycle_root": root,
+        "backup_dir": tmp_path / "backups", "apply": True}
+    original = database.read_bytes()
+    if same_event == schedule_supported == "confirmed":
+        with pytest.raises(RegistryInputError, match="must confirm the same event"):
+            approve_owner_check(database, review, **params)
+        with sqlite3.connect(database) as db:
+            with pytest.raises(ValueError, match="must confirm the same event"):
+                _approve(db, staged, {"schema_version": review["schema_version"], "candidate_sha256": staged,
+                    "decision": "pass", "actor": review["actor"], "reviewed_at": review["reviewed_at"],
+                    "authorization_reference": review["authorization_reference"],
+                    "audit_reference": review["audit_reference"], "reason": review["reason"],
+                    "source_checks": review["source_checks"]})
+            with pytest.raises(ValueError, match="requires exact independent review"):
+                _approve(db, staged, {"basis": "legacy accepted"}, status="accepted_legacy")
+        stale_evidence = deepcopy(review)
+        stale_evidence["source_checks"][0]["packet_sha256"] = "0" * 64
+        with pytest.raises(RegistryInputError, match="independent reviewer and exact evidence"):
+            approve_owner_check(database, stale_evidence, **params)
+    decisions.update(same_event=same_event, schedule_supported=schedule_supported,
+        reason=later_notice or announcement)
+    author = deepcopy(review)
+    author["actor"]["task_id"] = manifest["actor"]["task_id"]
+    with pytest.raises(RegistryInputError, match="independent reviewer and exact evidence"):
+        approve_owner_check(database, author, **params)
+    assert database.read_bytes() == original
+    if same_event != "confirmed" or schedule_supported != "confirmed":
+        with pytest.raises(RegistryInputError, match="must confirm the same event"):
+            approve_owner_check(database, review, **params)
+        assert database.read_bytes() == original
+        assert not _reader(database, tmp_path).meetings_all(base_date="2026-01-01")
+        return
+    assert approve_owner_check(database, review, **params)["status"] == "approved"
+    meetings = _reader(database, tmp_path).meetings_all(base_date="2026-01-01")
+    assert len(meetings) == 1 and meetings[0]["verification_status"] == "verified"
+    assert meetings[0]["location"] == room and meetings[0]["status"] == "scheduled"
+
+
 @pytest.mark.skipif(__import__('os').name == 'nt', reason='Existing native meeting fixture imports POSIX API management')
 def test_native_owner_meeting_keeps_supported_facts_and_truthful_provenance(tmp_path):
     from test_issue136_meetings import _database as native_database, _candidate

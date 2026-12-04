@@ -537,6 +537,15 @@ def _legacy_timezone_label(label: str) -> bool:
     return True
 
 
+def _schedule_timezone(token: str | None) -> str | None:
+    if token:
+        label = token.removeprefix("(").removesuffix(")")
+        if (_SCHEDULE_TIMEZONE.fullmatch(label)
+                or (label.isupper() or "/" in label) and _legacy_timezone_label(label)):
+            return label
+    return None
+
+
 def _timezone_label_in_body(body: str, label: str) -> bool:
     return re.search(
         rf"(?<![A-Za-z0-9_]){re.escape(label)}(?![A-Za-z0-9_+\-])",
@@ -634,12 +643,9 @@ def validate_extraction(value: Any, *, body: str) -> list[dict[str, Any]]:
             slot = heading_schedule["slot"]
             zone_token = heading_schedule["zone"]
             allowed_times = {slot.casefold()}
-            if zone_token:
-                label = zone_token.removeprefix("(").removesuffix(")")
-                if (_SCHEDULE_TIMEZONE.fullmatch(label)
-                        or (label.isupper() or "/" in label) and _legacy_timezone_label(label)):
-                    schedule_zone = label
-                    allowed_times.add(f"{slot} {zone_token}".casefold())
+            schedule_zone = _schedule_timezone(zone_token)
+            if schedule_zone:
+                allowed_times.add(f"{slot} {zone_token}".casefold())
             if raw_time is None or raw_time.casefold() not in allowed_times:
                 raise ValueError("raw_time_text must match the full bound event time slot")
         elif raw_time is not None and raw_time.casefold() not in body.casefold():

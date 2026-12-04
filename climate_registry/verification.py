@@ -329,6 +329,7 @@ def evaluate_snapshot(snapshot, *, reviews=(), packet_cache=None, candidate_bind
         effective = dict(packet, source_url=target["source_url"], website_candidate=packet.get("website_candidate"))
         if owner:
             effective["website_candidate"] = owner["public_fields"] if prefix == "meeting" else None
+            effective["verification_status"] = owner["verification_status"]
         effective.setdefault("checked_at", "")
         effective.setdefault("access_status", "unchecked")
         effective.setdefault("verification_status", "unchecked")

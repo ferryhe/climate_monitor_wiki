@@ -72,6 +72,26 @@ Each observation has:
   whose values differ from, or are absent in, `public_fields`. No excluded raw
   prose, classification, relevance, venue, timezone, or deadline fills the scope.
 
+For a native meeting whose official announcement uses different wording for
+`meeting` and `scheduled`, an observation can include `schedule_review` with
+`basis: same_event_published_schedule` and a nonempty `reason`. It must keep the
+exact retained source body and URL, primary event title, day, clock and venue,
+and any timezone explicitly given in that slot. If supplied, the original
+date wording must quote the day in the same slot. Both normalized values need a
+verbatim statement and the same primary record context in `field_evidence`.
+Ingest stages the proposal as unchecked. It leaves the literal evidence path
+available for meetings that quote both terms.
+
+The independent review template lists `schedule_reviews` for the exact source
+attempts that need this judgment. The reviewer reads the full frozen body and
+records `same_event: confirmed` and `schedule_supported: confirmed` with a reason
+only when the statement concerns the actual event and its official schedule
+still supports every proposed field. A cancellation or later change affecting
+that event, an announcement of a different event, or unresolved meaning keeps
+the candidate unpublished. Notices for other events must be checked in their
+own context. A generic final review or a legacy acceptance cannot publish a
+schedule proposal.
+
 Example field evidence:
 
 ```json
