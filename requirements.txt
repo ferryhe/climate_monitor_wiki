@@ -1,4 +1,6 @@
 fastapi>=0.115.0
+# FastAPI native telemetry requires the pre-1.46 OpenTelemetry logger signature.
+opentelemetry-api<1.46
 python-multipart>=0.0.20
 uvicorn[standard]>=0.30.0
 openai>=1.40.0
