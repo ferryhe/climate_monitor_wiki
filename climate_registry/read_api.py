@@ -5,6 +5,7 @@ import hashlib
 from copy import deepcopy
 import logging
 import math
+import re
 import sqlite3
 from contextlib import contextmanager
 from functools import wraps
@@ -28,6 +29,44 @@ from .information_checks import deduplicate_pdf_occurrences
 EXPECTED_SCHEMA_VERSION = SCHEMA_VERSION
 MAX_PUBLISHER_CHOICES = 500
 logger = logging.getLogger(__name__)
+
+
+def _pdf_report_metadata(document: dict[str, Any], document_sha256: str | None) -> dict[str, Any]:
+    from climate_monitor.edition6_calendar_actions import REPORT_SHA256
+
+    if document_sha256 != REPORT_SHA256:
+        return {}
+    pages = document.get("pages")
+    if not isinstance(pages, list) or not pages or not isinstance(pages[0], dict):
+        return {}
+    text = pages[0].get("text")
+    if not isinstance(text, str):
+        return {}
+    from climate_monitor.pdf_intake import _report_metadata
+
+    # Recover display dates without changing the parser used by immutable intake coverage.
+    text = re.sub(r"\bR\s*E\s*P\s*O\s*R\s*T\s*I\s*N\s*G\s+P\s*E\s*R\s*I\s*O\s*D\b",
+        "REPORTING PERIOD", text, flags=re.I)
+    text = re.sub(r"\bD\s*A\s*T\s*E\s+O\s*F\s+R\s*U\s*N\b", "DATE OF RUN", text, flags=re.I)
+    return _report_metadata(text)
+
+
+def _pdf_report_date(stored_date: str | None, document: dict[str, Any], document_sha256: str) -> str | None:
+    if stored_date:
+        return stored_date
+    return _pdf_report_metadata(document, document_sha256).get("date_of_run") or stored_date
+
+
+def _pdf_report_period(row: dict[str, Any], document: dict[str, Any]) -> dict[str, Any]:
+    period = {"reporting_period": document.get("reporting_period"),
+        "period_start": row.get("period_start"), "period_end": row.get("period_end")}
+    if all(period.values()):
+        return period
+    cover = _pdf_report_metadata(document, row.get("document_sha256"))
+    for field, value in period.items():
+        if not value and cover.get(field):
+            period[field] = cover[field]
+    return period
 
 
 class RegistryError(RuntimeError):
@@ -1072,7 +1111,7 @@ class RegistryReader:
                     document = self._pdf_document_json(row["document_json"], document_sha256=sha)
                     items.append({"report_id": sha, "document_sha256": sha, "source_kind": "pdf",
                         "report_title": document.get("title") or row["filename"], "filename": row["filename"],
-                        "report_date": row["date_of_run"], "article_count": article_count,
+                        "report_date": _pdf_report_date(row["date_of_run"], document, sha), "article_count": article_count,
                         "calendar_count": calendar_count, "page_count": document.get("page_count"),
                         "monitoring_status": "not_reported", "source_label": "PDF import"})
                 items.sort(key=lambda item: (item.get("report_date") or "", item["document_sha256"]), reverse=True)
@@ -1104,7 +1143,7 @@ class RegistryReader:
                 document = self._pdf_document_json(row["document_json"])
                 items.append({"report_id": sha, "document_sha256": sha, "source_kind": "pdf",
                     "report_title": document.get("title") or row["filename"], "filename": row["filename"],
-                    "report_date": row["date_of_run"], "article_count": len(articles.get(sha, [])),
+                    "report_date": _pdf_report_date(row["date_of_run"], document, sha), "article_count": len(articles.get(sha, [])),
                     "calendar_count": calendars.get(sha, 0), "page_count": document.get("page_count"),
                     "monitoring_status": "not_reported", "source_label": "PDF import"})
         return items
@@ -1176,7 +1215,8 @@ class RegistryReader:
             calendar_count = len(approved_calendar_ids & allowed_calendar_ids)
         item = {"report_id": document_sha256, "document_sha256": document_sha256,
             "source_kind": "pdf", "report_title": document.get("title") or document_row.get("filename"),
-            "filename": document_row.get("filename"), "report_date": document_row.get("date_of_run"),
+            "filename": document_row.get("filename"),
+            "report_date": _pdf_report_date(document_row.get("date_of_run"), document, document_sha256),
             "article_count": len(article_ids_for_document), "calendar_count": calendar_count,
             "page_count": document.get("page_count"), "monitoring_status": "not_reported",
             "source_label": "PDF import"}
@@ -1320,8 +1360,7 @@ class RegistryReader:
         if calendars:
             calendars = self.resolve_pdf_meeting_identities(calendars)
         calendars.sort(key=_pdf_calendar_sort_key)
-        item.update({"edition": document.get("edition"), "reporting_period": document.get("reporting_period"),
-            "period_start": document_row.get("period_start"), "period_end": document_row.get("period_end"),
+        item.update({"edition": document.get("edition"), **_pdf_report_period(document_row, document),
             **adopted_summary(connection, document_sha256, document),
             "pdf_metadata": (document.get("source") or {}).get("pdf_metadata") or {},
             "pdf_created_at": document_row.get("pdf_created_at"),
@@ -1564,8 +1603,7 @@ class RegistryReader:
                 calendars = [value for value in self.pdf_calendar_items_all(allowed_occurrence_ids=allowed_calendar_ids)
                     if value.get("source_document_sha256") == document_sha256]
                 source = document.get("source") or {}
-                item.update({"edition": document.get("edition"), "reporting_period": document.get("reporting_period"),
-                    "period_start": document_row.get("period_start"), "period_end": document_row.get("period_end"),
+                item.update({"edition": document.get("edition"), **_pdf_report_period(document_row, document),
                     **adopted_summary(connection, document_sha256, document),
                     "pdf_metadata": source.get("pdf_metadata") or {}, "pdf_created_at": document_row.get("pdf_created_at"),
                     "pdf_modified_at": document_row.get("pdf_modified_at"), "imported_at": document_row.get("imported_at"),
@@ -1597,8 +1635,7 @@ class RegistryReader:
                 if occurrences:
                     articles.append(self._pdf_report_article(payload, occurrences))
             source = document.get("source") or {}
-            item.update({"edition": document.get("edition"), "reporting_period": document.get("reporting_period"),
-                "period_start": row["period_start"], "period_end": row["period_end"],
+            item.update({"edition": document.get("edition"), **_pdf_report_period(row, document),
                 **adopted_summary(connection, document_sha256, document),
                 "pdf_metadata": source.get("pdf_metadata") or {}, "pdf_created_at": row.get("pdf_created_at"),
                 "pdf_modified_at": row.get("pdf_modified_at"), "imported_at": row["imported_at"],

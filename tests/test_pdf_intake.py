@@ -13,6 +13,7 @@ import pytest
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen.canvas import Canvas
 
+from climate_monitor.edition6_calendar_actions import REPORT_SHA256
 from climate_monitor.pdf_intake import (
     _extract_calendar_items,
     _is_calendar_date_line,
@@ -25,22 +26,85 @@ from climate_monitor.pdf_intake import (
     main,
 )
 from climate_registry.persistent import initialize_registry
+from climate_registry.read_api import _pdf_report_date, _pdf_report_metadata, _pdf_report_period
 from climate_registry.schema import apply_migrations
 
 
-def _report_pdf(path, calendar_date="4–5 Sep 2026", *, include_article=False):
+@pytest.mark.parametrize(("period_label", "run_label"), [
+    ("R E P O R T I N G  P E R I O D", "D AT E  O F  R U N"),
+    ("REPORTING PERIOD", "DATE OF RUN"),
+    ("REPORT ING\tPER I OD", "DA TE\nOF RU N"),
+])
+def test_report_display_reads_letter_spaced_labels(period_label, run_label):
+    metadata = _pdf_report_metadata({"pages": [{"text":
+        "Climate Risk Intelligence Report · Edition 6\n"
+        f"{period_label} 26 October – 30 November 2026\n"
+        f"{run_label} 2 December 2026\n"
+    }]}, REPORT_SHA256)
+    assert metadata["edition"] == 6
+    assert metadata["date_of_run"] == "2026-12-02"
+    assert metadata["period_start"] == "2026-10-26"
+    assert metadata["period_end"] == "2026-11-30"
+
+
+def test_pdf_report_date_recovers_missing_date_from_archived_cover():
+    document = {"pages": [{"text": "D AT E  O F  R U N 2 December 2026"}]}
+    assert _pdf_report_date(None, document, REPORT_SHA256) == "2026-12-02"
+    assert _pdf_report_date("2026-11-30", document, REPORT_SHA256) == "2026-11-30"
+    assert _pdf_report_date(None, {}, REPORT_SHA256) is None
+    cover = {"pages": [{"text": "R E P O R T I N G  P E R I O D 26 October – 30 November 2026 D AT E  O F  R U N 2 December 2026"}]}
+    metadata = _pdf_report_metadata(cover, REPORT_SHA256)
+    assert metadata["reporting_period"] == "26 October – 30 November 2026"
+    assert (metadata["period_start"], metadata["period_end"]) == ("2026-10-26", "2026-11-30")
+    assert _pdf_report_metadata({}, REPORT_SHA256) == {}
+    assert _pdf_report_period({"document_sha256": REPORT_SHA256, "period_start": "2026-10-27"}, cover) == {
+        "reporting_period": "26 October – 30 November 2026",
+        "period_start": "2026-10-27",
+        "period_end": "2026-11-30",
+    }
+    assert _pdf_report_period(
+        {"document_sha256": REPORT_SHA256, "period_start": "2026-10-27", "period_end": "2026-12-01"},
+        {**cover, "reporting_period": "Reviewed period"},
+    ) == {"reporting_period": "Reviewed period", "period_start": "2026-10-27", "period_end": "2026-12-01"}
+
+    unlabeled_cover = {"pages": [
+        {"text": "D AT E  O F  P U B L I C AT I O N 2 December 2026"},
+        cover["pages"][0],
+    ]}
+    assert _pdf_report_date(None, unlabeled_cover, REPORT_SHA256) is None
+    assert _pdf_report_period({"document_sha256": REPORT_SHA256}, unlabeled_cover) == {
+        "reporting_period": None, "period_start": None, "period_end": None,
+    }
+
+
+def test_cover_recovery_leaves_historical_pdf_fields_untouched():
+    historical_sha = "cb1dec18f41a58f7d4b085d0406a0355faee79894ad90ccb008d2ad4ea3ac786"
+    document = {"source": {"sha256": REPORT_SHA256}, "pages": [{"text":
+        "R E P O R T I N G  P E R I O D 13 – 25 October 2026\n"
+        "D AT E  O F  R U N 26 October 2026"
+    }]}
+    assert _pdf_report_date(None, document, historical_sha) is None
+    assert _pdf_report_date("", document, historical_sha) == ""
+    assert _pdf_report_period({"document_sha256": historical_sha, "period_start": ""}, document) == {
+        "reporting_period": None, "period_start": "", "period_end": None,
+    }
+
+
+def _report_pdf(path, calendar_date="4–5 Sep 2026", *, include_article=False, spaced_cover_labels=False):
     output = BytesIO()
     canvas = Canvas(output, pagesize=letter)
     canvas.setTitle("Climate intake source metadata")
     canvas.setAuthor("Test report author")
     canvas.setSubject("Original PDF metadata retention")
     canvas.setFont("Helvetica", 11)
+    period_label = "R E P O R T I N G  P E R I O D" if spaced_cover_labels else "REPORTING PERIOD"
+    run_label = "D AT E  O F  R U N" if spaced_cover_labels else "DATE OF RUN"
     for y, line in zip(
         (760, 744, 728, 712),
         (
             "Climate Risk Intelligence Report Edition 9",
-            "REPORTING PERIOD 1–2 September 2026",
-            "DATE OF RUN 3 September 2026",
+            f"{period_label} 1–2 September 2026",
+            f"{run_label} 3 September 2026",
             "42 organisations monitored",
         ),
     ):
@@ -69,6 +133,38 @@ def _report_pdf(path, calendar_date="4–5 Sep 2026", *, include_article=False):
     canvas.linkURL("https://example.org/climate-risk-conference/", (48, 676, 220, 694), relative=0)
     canvas.save()
     path.write_bytes(output.getvalue())
+
+
+def test_spaced_cover_display_recovery_preserves_exact_intake_replay(tmp_path):
+    from climate_registry.errors import RegistryInputError
+    from climate_registry.pdf_intake import persist_pdf_intake, validate_source_coverage
+
+    source = tmp_path / "spaced-cover.pdf"
+    _report_pdf(source, include_article=True, spaced_cover_labels=True)
+    bundle = import_pdf_reports([source])
+    document = bundle["documents"][0]
+    occurrence = bundle["articles"][0]["occurrences"][0]
+    assert bundle["source_coverage"]
+    assert document["date_of_run"] is occurrence["report_date"] is None
+    assert document["reporting_period"] is occurrence["reporting_period"] is None
+    assert _pdf_report_date(document["date_of_run"], document, REPORT_SHA256) == "2026-09-03"
+    assert _pdf_report_period({**document, "document_sha256": REPORT_SHA256}, document)["period_start"] == "2026-09-01"
+
+    database = tmp_path / "registry.sqlite3"
+    initialize_registry(database)
+    first = persist_pdf_intake(database, tmp_path / "backup", bundle)
+    retry = persist_pdf_intake(database, tmp_path / "backup", bundle)
+    assert first["added"]["article_occurrences"] == 1
+    assert retry["added"]["article_occurrences"] == 0
+
+    altered = deepcopy(bundle)
+    altered["documents"][0]["date_of_run"] = "2026-09-03"
+    with pytest.raises(RegistryInputError, match="coverage report source fields differ"):
+        validate_source_coverage(altered)
+    altered = deepcopy(bundle)
+    altered["articles"][0]["occurrences"][0]["report_date"] = "2026-09-03"
+    with pytest.raises(RegistryInputError, match="coverage article original text"):
+        validate_source_coverage(altered)
 
 
 def _borderless_dates_pdf(path):
