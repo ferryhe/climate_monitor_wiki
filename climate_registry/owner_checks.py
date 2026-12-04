@@ -20,6 +20,7 @@ from climate_monitor.meeting_fields import MEETING_FIELDS
 from .acquisition_review import digest, timestamp
 from .errors import RegistryBuildError, RegistryInputError, RegistryLockError
 from .information_checks import KINDS, _json, _sha
+from .owner_overview import is_overview, validate_overview, verify_archives
 from .persistent import _backup_connection, _backup_name, _exclusive_database_lock, _file_sha256, _sqlite_sidecars
 from .publication import _identity_aliases, canonical_entity, require_publication_migration, resolve_database, snapshot_entity, stage_snapshot
 
@@ -831,6 +832,11 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
     date_only = publication_date_only or date_fields_only or activity_dates_only
     fields = entry["public_fields"]
     identity = entry.get("source_identity")
+    review_overview = is_overview(entry)
+    if review_overview:
+        if date_only:
+            raise ValueError("official Overview source representation applies only to the article body")
+        validate_overview(target, entry)
     linked_version = None
     relative_deadline = isinstance(identity, dict) and identity.get("kind") == "relative_cma_deadline"
     if isinstance(identity, dict) and identity.get("kind") == "official_version_link":
@@ -848,7 +854,7 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
         and target.get("check_kind") == "meetings" and target.get("source_url") == ""
         and not target["fields"].get("source_urls"))
     if (capture["requested_url"] != target["source_url"] and not date_only
-            and not source_less_pdf_meeting and not linked_version):
+            and not source_less_pdf_meeting and not linked_version and not review_overview):
         raise ValueError("capture requested URL differs from observation")
     _url(capture["requested_url"]); _url(capture["final_url"])
     timestamp(capture["captured_at"])
@@ -1036,9 +1042,10 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
         raise ValueError("excluded original fields must be complete and exact")
     if deadline_derivation:
         fields = {**fields, "deadline_derivation": deadline_derivation}
-    if review_schedule:
+    if review_schedule or review_overview:
+        scope = "schedule_review_required" if review_schedule else "overview_review_required"
         return {"public_fields": fields, "original_verification_status": original, "excluded_fields": excluded,
-            "verification_status": "unchecked", "schedule_review_required": True}
+            "verification_status": "unchecked", scope: True}
     return {"public_fields": fields, "original_verification_status": original, "excluded_fields": excluded,
         "verification_status": "verified" if fields else "conflict" if original == "conflict" else "unchecked"}
 
@@ -1091,6 +1098,8 @@ def validate_manifest(manifest, *, require_current_taxonomy=True, strict_date_ty
         if target not in targets or key in seen:
             raise ValueError("owner check contains a duplicate or unplanned target")
         seen.add(key)
+        if is_overview(entry) and version != EDITORIAL_CHECK_VERSION:
+            raise ValueError("official Overview needs the v2 Article editorial scope")
         validate_observation(target, entry, strict_date_types=strict_date_types, strict_ranges=strict_ranges)
         if version == EDITORIAL_CHECK_VERSION:
             _validate_editorial_metadata(entry.get("editorial_metadata"), taxonomy_identity=taxonomy,
@@ -1215,7 +1224,7 @@ def _ingest_one(connection, database, manifest, apply):
     return {"status": "staged", "run_id": run_id, "candidate_sha256": sha,
         "review_schema_version": review_version, "fact_publication": "awaiting_independent_owner_review"}
 
-def prepare_owner_checks(database, manifests, *, root):
+def prepare_owner_checks(database, manifests, *, root, overview_runtime=None):
     """Read-only preflight into complete ready/held/invalid owner manifests."""
     from .item_lifecycle import partition_items, record_items
     database = resolve_database(database)
@@ -1228,6 +1237,8 @@ def prepare_owner_checks(database, manifests, *, root):
         for index, manifest in enumerate(manifests):
             try:
                 validate_manifest(manifest, strict_date_types=True, strict_ranges=False)
+                if manifest["schema_version"] == EDITORIAL_CHECK_VERSION:
+                    verify_archives(manifest, overview_runtime)
                 plan = manifest["plan"]
                 key = (plan["entity_kind"], plan["entity_id"])
                 if Path(plan["registry_database"]).resolve() != database or keys.count(key) != 1:
@@ -1255,7 +1266,8 @@ def prepare_owner_checks(database, manifests, *, root):
         "execution": "not_dispatched"}
 
 
-def ingest_owner_check(database, manifest, *, queue_dir, backup_dir=None, apply=False, expected_database_sha256=None):
+def ingest_owner_check(database, manifest, *, queue_dir, backup_dir=None, apply=False,
+                       expected_database_sha256=None, overview_runtime=None):
     """One object or a bounded list: preflight all, one backup, atomic writes."""
     try:
         database = resolve_database(database)
@@ -1265,6 +1277,8 @@ def ingest_owner_check(database, manifest, *, queue_dir, backup_dir=None, apply=
         keys = set()
         for item in manifests:
             validate_manifest(item, strict_date_types=True, strict_ranges=False)
+            if item["schema_version"] == EDITORIAL_CHECK_VERSION:
+                verify_archives(item, overview_runtime)
             if Path(item["plan"]["registry_database"]).resolve() != database:
                 raise ValueError("owner plan belongs to another Registry")
             if item.get("schema_version") != "article_identity_relations.v1" and len({entry["target"]["check_kind"] for entry in item["observations"]}) != 1:
@@ -1344,6 +1358,8 @@ def owner_packet(snapshot, target, row, packet):
 def public_owner_verification(snapshot, target, row, packet, reviews, *, legacy_date_projection=False):
     outcome = owner_packet(snapshot, target, row, packet)
     schedule_review_required = outcome.pop("schedule_review_required", False)
+    overview_review_required = outcome.pop("overview_review_required", False)
+    scoped_review = schedule_review_required or overview_review_required
     candidate = snapshot.get("_approved_candidate_sha256") or digest(snapshot)
     capture = packet["owner_observation"]["capture"]
     version = packet["schema_version"]
@@ -1355,6 +1371,12 @@ def public_owner_verification(snapshot, target, row, packet, reviews, *, legacy_
     if isinstance(identity, dict) and identity.get("kind") == "official_version_link":
         origin = identity["origin_capture"]
         verification["official_version_origin"] = {"landing_url": origin["final_url"], "sha256": origin["sha256"]}
+    if overview_review_required:
+        verification["source_representation"] = {
+            "kind": "official_report_overview", "report_number": identity["report_number"],
+            "directory_source_sha256": identity["directory_handoff"]["artifacts"][0]["sha256"],
+            "attachment_source_sha256": identity["attachment_handoff"]["artifacts"][0]["sha256"],
+        }
     if version == EDITORIAL_CHECK_VERSION:
         metadata = packet["editorial_metadata"]
         public_metadata = None if metadata is None else {"categories": list(metadata["categories"]), "keywords": list(metadata["keywords"])}
@@ -1367,7 +1389,7 @@ def public_owner_verification(snapshot, target, row, packet, reviews, *, legacy_
             "source_url": target["source_url"], "date_kind": "publication_date"}
     from .enrichment_contract import reviewed_content_receipt
     content_review = reviewed_content_receipt(snapshot, reviews)
-    if content_review is not None and not schedule_review_required:
+    if content_review is not None and not scoped_review:
         if outcome["verification_status"] != "verified":
             return "owner_public_scope_unsupported", None
         source_reviewer = content_review.get("source_reviewer", content_review["reviewer"])
@@ -1387,10 +1409,10 @@ def public_owner_verification(snapshot, target, row, packet, reviews, *, legacy_
         if (receipt.get("schema_version") in accepted_versions and review.get("status") == "pass" and review.get("candidate_sha256") == candidate
                 and review.get("review_id") == digest([candidate, "pass", receipt])):
             validate_review(snapshot, receipt)
-            if outcome["verification_status"] != "verified" and not schedule_review_required:
+            if outcome["verification_status"] != "verified" and not scoped_review:
                 return "owner_public_scope_unsupported", None
             verified = {**verification, "reviewer": receipt["actor"], "review_id": review["review_id"]}
-            if schedule_review_required:
+            if scoped_review:
                 verified["verification_status"] = "verified"
             if legacy_date_projection and "publication_date_evidence" in verified:
                 # Historical occurrence_json hashes include this nested insertion order.
@@ -1423,8 +1445,9 @@ def review_bindings(snapshot):
                 raise ValueError("owner sources disagree on the public or editorial scope of one observation")
         binding = {"attempt_id": row["attempt_id"], "packet_sha256": row["packet_sha256"], "capture_sha256": packet["owner_observation"]["capture"]["sha256"],
             "public_fields_sha256": digest(packet["public_fields"]), "actor": packet["actor"]}
-        if outcome.get("schedule_review_required"):
-            binding["schedule_review_required"] = True
+        for scope in ("schedule_review_required", "overview_review_required"):
+            if outcome.get(scope):
+                binding[scope] = True
         if packet["schema_version"] == EDITORIAL_CHECK_VERSION:
             binding.update(check_schema_version=EDITORIAL_CHECK_VERSION,
                 editorial_metadata_sha256=packet["editorial_metadata_sha256"])
@@ -1479,6 +1502,9 @@ def owner_review_template(database, candidate_sha256):
         result["review_scope"] = "source_fields_and_article_editorial_metadata"
     if attempts := [binding["attempt_id"] for binding in bindings if binding.get("schedule_review_required")]:
         result["schedule_reviews"] = {attempt: {"same_event": "", "schedule_supported": "", "reason": ""} for attempt in attempts}
+    if attempts := [binding["attempt_id"] for binding in bindings if binding.get("overview_review_required")]:
+        result["overview_reviews"] = {
+            attempt: {"same_work": "", "overview_scope_supported": "", "reason": ""} for attempt in attempts}
     result["enrichment_contract"] = contract
     return result
 
@@ -1520,6 +1546,14 @@ def validate_review(snapshot, receipt):
                     or judgment["same_event"] != "confirmed" or judgment["schedule_supported"] != "confirmed"
                     or not _nonempty(judgment["reason"]) for judgment in judgments.values())):
             raise ValueError("independent review must confirm the same event and its supported published schedule")
+    overview_attempts = {binding["attempt_id"] for binding in bindings if binding.get("overview_review_required")}
+    if overview_attempts:
+        judgments = receipt.get("overview_reviews")
+        if (not isinstance(judgments, dict) or set(judgments) != overview_attempts
+                or any(not isinstance(judgment, dict) or set(judgment) != {"same_work", "overview_scope_supported", "reason"}
+                    or judgment["same_work"] != "confirmed" or judgment["overview_scope_supported"] != "confirmed"
+                    or not _nonempty(judgment["reason"]) for judgment in judgments.values())):
+            raise ValueError("independent review must confirm the same official report and supported Overview scope")
     if any(timestamp(receipt["reviewed_at"]) < timestamp(row["checked_at"]) for prefix in ("article", "meeting")
             for row in snapshot["tables"].get(prefix + "_check_attempts", []) if row["attempt_id"] in {item["attempt_id"] for item in bindings}):
         raise ValueError("independent review predates its source check")

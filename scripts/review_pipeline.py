@@ -97,6 +97,7 @@ def main(argv=None):
     parser.add_argument("--config", type=Path)
     parser.add_argument("--item", action="append", help="exact Registry candidate SHA for an item handoff")
     parser.add_argument("--decision-id", help="exact imported human reply to resume")
+    parser.add_argument("--overview-runtime", type=Path, help="Local acquisition runtime for prepare-owner Overview proofs")
     parser.add_argument("--backup-dir", type=Path)
     parser.add_argument("--runtime-wiki-dir", type=Path)
     parser.add_argument("--send", action="store_true", help="Enable actual delivery after the separate production cutover")
@@ -126,7 +127,7 @@ def main(argv=None):
                 result = items.record_dispute(root, database, **value)
             else:
                 from climate_registry.owner_checks import prepare_owner_checks
-                result = prepare_owner_checks(database, value, root=root)
+                result = prepare_owner_checks(database, value, root=root, overview_runtime=args.overview_runtime)
         print(json.dumps(result, sort_keys=True))
         return 0
     verification_report = None

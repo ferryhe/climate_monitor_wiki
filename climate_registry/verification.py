@@ -825,6 +825,8 @@ def public_snapshot_view(snapshot, verdict, canonical=None, primary_display=None
                 from .enrichment_contract import inherited_editorial_projection
                 view["derived_display"].update(inherited_editorial_projection(snapshot))
             view["derived_display"]["checked_source_url"] = owner.get("final_url") or owner["source_url"]
+            if owner.get("source_representation"):
+                view["derived_display"]["original_source_url"] = owner["source_url"]
             if owner["public_fields"].get("publication_date"):
                 view["derived_display"].update(publication_date=owner["public_fields"]["publication_date"],
                     publication_date_evidence=owner.get("publication_date_evidence"))

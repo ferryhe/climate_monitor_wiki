@@ -875,13 +875,18 @@ def _approve(connection, sha, receipt, *, status="pass", information_groups=None
         validate_publication(connection, snapshot, receipt)
         return _record_approval(connection, row, sha, status, receipt)
     if status in {"pass", "accepted_legacy"}:
-        if snapshot["entity_kind"] == "meeting" and any(
-                json.loads(attempt["packet_json"]).get("schedule_review_required")
-                for attempt in snapshot["tables"].get("meeting_check_attempts", [])):
+        for kind, table, scope, label in (
+            ("meeting", "meeting_check_attempts", "schedule_review_required", "a source schedule proposal"),
+            ("pdf_article", "article_check_attempts", "overview_review_required", "an official Overview proposal"),
+        ):
+            if snapshot["entity_kind"] != kind or not any(
+                    json.loads(attempt["packet_json"]).get(scope)
+                    for attempt in snapshot["tables"].get(table, [])):
+                continue
             from .owner_checks import review_bindings, validate_review
-            if any(binding.get("schedule_review_required") for binding in review_bindings(snapshot)):
+            if any(binding.get(scope) for binding in review_bindings(snapshot)):
                 if status != "pass":
-                    raise ValueError("a source schedule proposal requires exact independent review")
+                    raise ValueError(label + " requires exact independent review")
                 validate_review(snapshot, receipt)
         if status == "accepted_legacy" and snapshot.get("enrichment_scope") and "publication_date_only" not in snapshot:
             raise ValueError("new enrichment scope requires a new exact review, not legacy acceptance")

@@ -106,6 +106,26 @@ An unavailable/unsupported observation has empty `public_fields` and
 A complete corrected public scope can be verified while the original remains
 partial/conflicting. This does not label the unsupported original as verified.
 
+### Official report Overview PDF
+
+A `pdf_article` v2 check may take its title, summary and editorial evidence from a separately listed
+official Overview. The plan retains the report directory as its original URL. Provide
+`source_identity.kind: "official_report_overview"`, the shared `report_number`,
+the same-job `directory_handoff` and `directory_text`, the separate `attachment_handoff`,
+and the exact `extraction_tool` and `pypdf_version`. The directory must name the full report and
+Overview under the same document number with distinct publisher URLs. The Overview PDF must
+carry that number and identify itself in its front matter. The new v2 summary labels its scope as
+“official Overview” and supplies its literal `field_evidence.summary.supporting_passages` as
+`{"page": <PDF file page>, "excerpt": "<text>"}` entries.
+
+Pass `--overview-runtime /path/to/local/runtime` to `prepare-owner` and `ingest-owner-check`.
+These commands re-open both original caller-owned Jobs with the existing 8 MiB limit
+and verify the directory derivation and the local PDF extraction. Keep that archive locally.
+Each exact-source O3 `overview_reviews` entry must confirm `same_work` and
+`overview_scope_supported`, with a reason from an independent reviewer. O4 and public
+reads use the frozen proof. They do not need the source archive. Dates use the separate typed
+publication date workflow against the directory. The public checked URL points to the Overview.
+
 ## Ingest, inspect the new candidate, then independently approve
 
 The same commands accept one object or a JSON list of up to 100 objects. Use a
