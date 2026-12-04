@@ -204,7 +204,7 @@ def published_snapshots(connection, kinds, entity_ids=None, *, candidate_cache=N
 
     if apply_policy:
         from .verification import evaluate_snapshot, canonical_target, permitted_view, review_context
-        reviews = review_context(connection)
+        reviews = review_context(connection, bound_snapshots={candidate_bindings[key]: value for key, value in snapshots.items()})
         verdicts = {key: evaluate_snapshot(value, reviews=reviews.get(candidate_bindings[key], ()), packet_cache=packet_cache,
             candidate_binding=candidate_bindings.get(key)) for key, value in snapshots.items()}
     # Alias identity is frozen in the approved candidate dependencies. Current
@@ -270,7 +270,12 @@ def published_snapshots(connection, kinds, entity_ids=None, *, candidate_cache=N
             if target and target_snapshot is None:
                 target_snapshot = published_snapshots(connection, (target[0],), entity_ids={target[0]: [target[1]]},
                     candidate_cache=candidate_cache, apply_policy=False, include_hidden=include_hidden).get(target)
-            target_verdict = verdicts.get(target) or (evaluate_snapshot(target_snapshot, reviews=reviews.get(digest(target_snapshot), ()), packet_cache=packet_cache, candidate_binding=digest(target_snapshot)) if target_snapshot else None)
+            target_verdict = verdicts.get(target)
+            if target_snapshot is not None and target_verdict is None:
+                sha = digest(target_snapshot)
+                target_reviews = review_context(connection, bound_snapshots={sha: target_snapshot})
+                target_verdict = evaluate_snapshot(target_snapshot, reviews=target_reviews.get(sha, ()),
+                    packet_cache=packet_cache, candidate_binding=sha)
             view = permitted_view(snapshot, verdicts[key], target_snapshot, target_verdict)
             if view is not None:
                 public_key = (view["entity_kind"], view["entity_id"])

@@ -76,18 +76,30 @@ def _supported_fields(target, packet):
     return bool(required) and all((packet.get("comparisons") or {}).get(key, {}).get("status") == "supported" for key in required)
 
 
-def review_context(connection, *, candidate_sha256=None):
-    """Small immutable receipts, read in the same transaction as candidate evidence."""
+def review_context(connection, *, candidate_sha256=None, bound_snapshots=None):
+    """Read immutable receipts for already bound snapshots or a standalone review scan."""
     values = {}
     review_query = "SELECT review_id,candidate_sha256,status,receipt_json FROM registry_reviews WHERE status='pass'"
     review_parameters = ()
-    if candidate_sha256 is not None:
+    if bound_snapshots is not None:
+        if not bound_snapshots:
+            return values
+        review_query += " AND candidate_sha256 IN (SELECT value FROM json_each(?))"
+        review_parameters = (json.dumps(list(bound_snapshots)),)
+    elif candidate_sha256 is not None:
         review_query += " AND candidate_sha256=?"
         review_parameters = (candidate_sha256,)
     for row in connection.execute(review_query, review_parameters):
         item = dict(row) if hasattr(row, "keys") else dict(zip(("review_id", "candidate_sha256", "status", "receipt_json"), row))
         values.setdefault(item["candidate_sha256"], []).append(item)
     from .enrichment_contract import approval_context
+    if bound_snapshots is not None:
+        for sha in values:
+            snapshot = bound_snapshots[sha]
+            scope = snapshot.get("enrichment_scope")
+            if isinstance(scope, dict) and scope.get("operation_scope") is not None:
+                values[sha] = approval_context(connection, snapshot, values[sha])
+        return values
     for sha in values:
         row = connection.execute("SELECT candidate_sha256,snapshot_json FROM registry_candidates WHERE candidate_sha256=? AND json_extract(snapshot_json,'$.enrichment_scope.operation_scope') IS NOT NULL", (sha,)).fetchone()
         if row and row[0] in values:
