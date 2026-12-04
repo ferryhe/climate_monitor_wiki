@@ -2055,8 +2055,9 @@ function registryMetric(label, value) {
 function registryArticleDateLabel(article, field) {
   const date = article?.[field];
   const evidence = article?.[`${field}_evidence`];
-  if (evidence?.date_normalization === "month_midpoint" && evidence.source_date_precision === "month") {
-    return `${evidence.text || date} (normalized to ${date} for sorting)${evidence.authority === "human_override" ? " · human override" : ""}`;
+  if ((evidence?.date_normalization === "month_midpoint" && evidence.source_date_precision === "month")
+      || (field === "content_date" && article.content_date_precision === "month")) {
+    return `${evidence?.text || (field === "content_date" ? date.slice(0, 7) : date)} (normalized to ${date} for sorting)${field !== "content_date" && evidence?.authority === "human_override" ? " · human override" : ""}`;
   }
   return `${date}${evidence?.authority === "human_override" ? " · human override" : ""}`;
 }
@@ -3375,7 +3376,8 @@ async function loadRegistryArticle(articleId, articleSource = "registry", fallba
     }
     els.registryArticleMeta.append(...metrics);
     if (article.content_date) {
-      els.registryArticleMeta.append(registryMetric(article.content_date_label || "Content date", `${article.content_date} · ${article.content_date_authority}`));
+      const date = article.content_date_precision === "month" ? registryArticleDateLabel(article, "content_date") : article.content_date;
+      els.registryArticleMeta.append(registryMetric(article.content_date_label || "Content date", `${date} · ${article.content_date_authority}`));
     }
     if (article.content_update?.change_note) {
       els.registryArticleMeta.append(registryMetric("What changed", article.content_update.change_note));
