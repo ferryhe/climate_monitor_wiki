@@ -122,6 +122,12 @@ els.registryMeetingSearch.value = 'COP31';
 els.registryMeetingVerification.value = 'unchecked';
 await context.loadRegistryMeetings();
 assert.match(calls.at(-1), /query=COP31&base_date=1900-01-01&verification_status=unchecked$/);
+els.registryMeetingVerification.value = '';
+await context.loadRegistryMeetings({ focusId: 'approved-calendar-event', focusName: 'Conference of the Parties '.repeat(12) });
+const directMeeting = new URL(calls.at(-1), 'https://example.org');
+assert.equal(directMeeting.searchParams.get('query'), null);
+assert.equal(directMeeting.searchParams.get('base_date'), '1900-01-01');
+assert.equal(directMeeting.searchParams.get('include_unknown'), 'true');
 
 const input = (value = '') => ({ value, listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; } });
 const form = input();

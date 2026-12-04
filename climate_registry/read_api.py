@@ -147,6 +147,12 @@ def validate_page(page: int, page_size: int) -> tuple[int, int]:
     return page, page_size
 
 
+def _meeting_record_reference(snapshot):
+    if sha := snapshot.get("_approved_candidate_sha256"):
+        return {"entity_kind": snapshot["entity_kind"], "entity_id": snapshot["entity_id"],
+            "candidate_sha256": sha}
+
+
 def _attach_reviewed_meeting_source(record: dict[str, Any], owner: dict[str, Any]) -> None:
     """Expose a receipt-bound meeting source without changing retained source rows."""
     if (owner.get("verification_status") != "verified" or not owner.get("review_id")
@@ -2736,7 +2742,7 @@ class RegistryReader:
                 if cache_key in self._pdf_calendar_collection_cache:
                     return deepcopy(self._pdf_calendar_collection_cache[cache_key])
                 candidates = self._public_candidates("meeting", "pdf_meeting")
-                items_by_id = {}
+                items_by_id, references = {}, {}
                 approved_documents = {}
                 for snapshot in candidates.values():
                     tables, dependencies = snapshot.get("tables", {}), snapshot.get("dependencies", {})
@@ -2758,6 +2764,7 @@ class RegistryReader:
                             raise RegistryContractError("invalid PDF calendar item data") from exc
                         if not isinstance(item, dict):
                             raise RegistryContractError("invalid PDF calendar item data")
+                        item.pop("record_reference", None)
                         item.update(occurrence_id=occurrence_id, type_safe_classification=classification,
                             source_kind="pdf", source_document_sha256=row.get("source_document_sha256"))
                         document = documents.get(row.get("source_document_sha256"))
@@ -2772,9 +2779,15 @@ class RegistryReader:
                             candidate_binding=self._published_candidate_sha(snapshot)))
                         item.update(snapshot.get("_manual_public_verifications", {}).get(occurrence_id, {}))
                         from climate_monitor.meeting_fields import pdf_meeting_fields
+                        if snapshot["entity_kind"] == "pdf_meeting" and row["event_id"] == snapshot["entity_id"]:
+                            references[(occurrence_id, row["source_document_sha256"], row["event_id"])] = _meeting_record_reference(snapshot)
                         items_by_id[occurrence_id] = pdf_meeting_fields(item)
                 items = list(items_by_id.values())
                 self._restore_approved_calendar_fields(connection, items, approved_documents)
+                for item in items:
+                    key = (item["occurrence_id"], item["source_document_sha256"], item.get("event_id"))
+                    if not item.get("metadata_only") and key in references:
+                        item["record_reference"] = references[key]
                 if items:
                     items = self.resolve_pdf_meeting_identities(items)
                 items.sort(key=_pdf_calendar_sort_key)
@@ -2782,10 +2795,16 @@ class RegistryReader:
                 return items
             if not self._has_pdf_intake(connection):
                 return []
-            manual_states = {}
+            manual_states, references = {}, {}
             if self.public and connection.execute("SELECT 1 FROM sqlite_temp_master WHERE name='public_snapshot_metadata'").fetchone():
-                for (encoded,) in connection.execute("SELECT snapshot_json FROM public_snapshot_metadata"):
-                    manual_states.update(json.loads(encoded).get("_manual_public_verifications", {}))
+                for (encoded,) in connection.execute(
+                        "SELECT snapshot_json FROM public_snapshot_metadata WHERE entity_kind IN ('meeting','pdf_meeting')"):
+                    snapshot = json.loads(encoded)
+                    manual_states.update(snapshot.get("_manual_public_verifications", {}))
+                    if snapshot["entity_kind"] == "pdf_meeting":
+                        for row in snapshot["tables"].get("pdf_intake_calendar_items", []):
+                            if row["event_id"] == snapshot["entity_id"]:
+                                references[(row["occurrence_id"], row["source_document_sha256"], row["event_id"])] = _meeting_record_reference(snapshot)
             rows = connection.execute(
                 """SELECT c.occurrence_id, c.item_json, c.source_document_sha256,
                           c.type_safe_classification_json, d.filename AS source_filename
@@ -2806,6 +2825,7 @@ class RegistryReader:
                     raise RegistryContractError("invalid PDF calendar item data") from exc
                 if not isinstance(item, dict):
                     raise RegistryContractError("invalid PDF calendar item data")
+                item.pop("record_reference", None)
                 item["occurrence_id"] = row["occurrence_id"]
                 try:
                     item["type_safe_classification"] = (
@@ -2849,6 +2869,10 @@ class RegistryReader:
         from .information_checks import latest_checks
         with self.connect() as connection:
             items = [dict(pdf_meeting_fields(item), **(manual_states.get(item["occurrence_id"]) or latest_checks(connection, "meetings", item))) for item in items]
+            for item in items:
+                key = (item["occurrence_id"], item["source_document_sha256"], item.get("event_id"))
+                if not item.get("metadata_only") and key in references:
+                    item["record_reference"] = references[key]
         if self.public and items:
             items = self.resolve_pdf_meeting_identities(items)
         items.sort(key=_pdf_calendar_sort_key)
@@ -3325,6 +3349,8 @@ class RegistryReader:
                 lineage = None
                 for record in payload["records"]:
                     snapshot = snapshot_metadata(connection, "meeting", record["event_id"]) or {}
+                    if snapshot:
+                        record["record_reference"] = _meeting_record_reference(snapshot)
                     if snapshot.get("identity_mapping"):
                         if lineage is None:
                             lineage = {event["event_id"]: event for event in self._approved_meeting_records(
@@ -3422,6 +3448,7 @@ class RegistryReader:
             event = next((dict(row) for row in tables.get("climate_events", []) if row.get("event_id") == identity), None)
             if event is None:
                 raise RegistryContractError("published meeting snapshot has no event row")
+            event["record_reference"] = _meeting_record_reference(snapshot)
             owner = snapshot.get("derived_display", {}).get("owner_agent_verification")
             if owner:
                 _attach_reviewed_meeting_source(event, owner)

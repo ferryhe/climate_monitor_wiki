@@ -451,6 +451,8 @@ class EvidenceTurn:
                     self.chars += len(body)
                     value = {**existing, "text": body, "source": {**existing["source"], "snippet": body[:600], "version": version,
                         "truncated": len(body) < len(text) or item.get("truncated", False)}}
+                    if existing["source"].get("entity_kind") in {"meeting", "pdf_meeting"}:
+                        value["source"]["excerpt"] = body
                     if kind == "web":
                         value["source"].update(retrieved_at=item.get("retrieved_at"), requested_url=item.get("requested_url"),
                             reader_url=item.get("reader_url"), final_url=item.get("final_url"), url=(urls or [existing["source"]["url"]])[0],
@@ -463,6 +465,8 @@ class EvidenceTurn:
                     self.chars += len(body) - len(existing["text"])
                     existing["text"] = body
                     existing["source"].update(snippet=body[:600], truncated=len(body) < len(text))
+                    if existing["source"].get("entity_kind") in {"meeting", "pdf_meeting"}:
+                        existing["source"]["excerpt"] = body
                 return existing
         available = MAX_TEXT - self.chars
         source_limit = 16
@@ -515,6 +519,11 @@ class EvidenceTurn:
             source.update({key: item[key] for key in ("event_type", "deadline_type", "start_date", "deadline_date",
                 "date_precision", "deadline_derivation") if item.get(key)})
             source.update(date=item.get("start_date") or item["deadline_date"], date_kind="event_date")
+        if (not candidate and item.get("entity_kind") in {"meeting", "pdf_meeting"}
+                and item.get("excerpt") and item["excerpt"] in body):
+            source.update({key: item[key] for key in ("entity_kind", "entity_id",
+                "published_candidate_sha256", "document_id", "excerpt")})
+            source["date_kind"] = "event_date"
         if article_id or (kind == "wiki" and "content_date_basis" in item):
             from climate_registry.article_dates import CONTENT_DATE_FIELDS
             source.update({key: item[key] for key in CONTENT_DATE_FIELDS if key in item})
@@ -998,7 +1007,7 @@ class EvidenceTurn:
                 for item in items[:12]:
                     key = identity(item)
                     facts = chronology.get("meeting:" + str(key), {})
-                    evidence = self.add(item, kind="meeting", text=self.meeting_text(item, facts), version=facts.get("knowledge_id") or item.get("content_sha256") or item.get("source_document_sha256"), candidate=not self.source_only)
+                    evidence = self.add_meeting(item, facts, candidate=not self.source_only)
                     if evidence:
                         if self.source_only and key not in self.ordered:
                             self.ordered.append(key)
@@ -1141,13 +1150,31 @@ class EvidenceTurn:
         for hit in hits:
             item = hit.to_source(len(self.sources) + 1, self.owner.responder.base_source_url)
             item["evidence_id"] = hit.chunk.id
-            text = hit.chunk.text if self.source_only else web_excerpt(hit.chunk.markdown or hit.chunk.text, query, 1400)
+            text = item.get("excerpt") or (hit.chunk.text if self.source_only else
+                web_excerpt(hit.chunk.markdown or hit.chunk.text, query, 1400))
             evidence = self.add(item, kind="wiki", text=text, urls=self.wiki_source_urls(item, hit.chunk), candidate=not self.source_only)
             if evidence:
                 result.append(evidence)
         if not result:
             self.notes.append("No matching evidence in the available Wiki corpus; this does not prove no evidence exists.")
         return result
+
+    def add_meeting(self, item, facts, *, candidate=False):
+        text = self.meeting_text(item, facts)
+        version = facts.get("knowledge_id") or item.get("content_sha256") or item.get("source_document_sha256")
+        reference = item.get("record_reference") or {}
+        sha = reference.get("candidate_sha256")
+        if not candidate and sha:
+            matches = [chunk for chunk in self.owner.responder.kb.chunks
+                if chunk.id == "dates:" + sha
+                and chunk.date_metadata.get("entity_kind") == reference.get("entity_kind")
+                and chunk.date_metadata.get("entity_id") == reference.get("entity_id")]
+            if len(matches) == 1:
+                chunk = matches[0]
+                item = {**item, **chunk.date_metadata, "name": chunk.heading,
+                    "document_id": chunk.path, "excerpt": chunk.markdown}
+                text = chunk.markdown + "\n\n" + text
+        return self.add(item, kind="meeting", text=text, version=version, candidate=candidate)
 
     def get_meeting_details(self, event_id):
         reader = self.reader()
@@ -1167,7 +1194,7 @@ class EvidenceTurn:
         self.ordered = list(self.previous.get("ordered", [])) or [event_id]
         if self.source_order is None and any(entry["kind"] == "meeting" and entry["source"].get("evidence_id") == event_id for entry in self.previous.get("source_order", [])):
             self.source_order = copy.deepcopy(self.previous["source_order"])
-        return self.add(item, kind="meeting", text=self.meeting_text(item, facts), version=facts.get("knowledge_id") or item.get("content_sha256"))
+        return self.add_meeting(item, facts)
 
     def get_source_details(self, evidence_id, focus=None):
         entries = [*self.previous.get("source_order", []), *(self.source_order or []),
@@ -1193,6 +1220,15 @@ class EvidenceTurn:
                 item.pop("score", None)
             document = next((doc for doc in [*self.owner.responder.kb.documents, *self.owner.responder.kb.source_documents]
                 if doc.path == chunk.path), None)
+            if item.get("entity_kind") in {"meeting", "pdf_meeting"}:
+                limit = MAX_TEXT - self.chars if self.source_only else MAX_TEXT // 2 - self.chars
+                if limit <= 0:
+                    return {"status": "budget_exhausted", "reason": "No text allowance remains for this Dates section."}
+                text = chunk.markdown[:limit]
+                item["excerpt"] = text
+                item["truncated"] = len(text) < len(chunk.markdown)
+                return self.add(item, kind="wiki", text=text, urls=self.wiki_source_urls(item, chunk),
+                    version=item["published_candidate_sha256"], expand=True, refocus=bool(focus))
             body = document.markdown if document else chunk.markdown or chunk.text
             original_body = body
             version = re.search(r"^Registry content version:\s*(\S+)", body, re.M)
@@ -1872,7 +1908,7 @@ class EvidenceTurn:
         return None
 
     def final_feedback(self, draft):
-        indices = {int(index) for group in re.findall(r"\[([\d,\s–-]+)\]", draft) for index in re.findall(r"\d+", group)}
+        indices = {int(index) for group in re.findall(r"\[([\d,，\s–-]+)\]", draft) for index in re.findall(r"\d+", group)}
         registered = sorted(source["index"] for source in self.sources)
         facts = {"original_question": self.question, "registered_citations": registered,
             "canonical_citations": self.citation_catalog(), "research_plan": self.research_plan,
@@ -1924,7 +1960,7 @@ class EvidenceTurn:
             valid = [index for index in indices if index in allocated]
             invalid_citations |= len(valid) != len(indices)
             return "[" + ", ".join(map(str, valid)) + "]" if valid else ""
-        text = re.sub(r"\[([\d,\s]+)\]", allocated_citation, text)
+        text = re.sub(r"\[([\d,，\s]+)\]", allocated_citation, text)
         if invalid_citations:
             text += "\n\nCitation limitation: some requested citations had no registered evidence; discovery previews do not verify page facts."
         if KNOWLEDGE_CHANGE.search(self.question) and any("No confirmed matches in this knowledge-time window" in note for note in self.notes) and "No confirmed matches" not in text:

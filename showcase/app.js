@@ -299,8 +299,8 @@ function inlineFmt(raw) {
     .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
     .replace(/(?<!\w)_([^_\n]+)_(?!\w)/g, "<em>$1</em>")
     .replace(/https?:\/\/[^\s<]+/g, (url) => keepLink(url))
-    .replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (_, value) => value
-      .split(/\s*,\s*/)
+    .replace(/\[(\d+(?:\s*[,，]\s*\d+)*)\]/g, (_, value) => value
+      .split(/\s*[,，]\s*/)
       .map((index) => `<button class="citation" type="button" data-citation-index="${index}" aria-label="Show cited evidence [${index}]">[${index}]</button>`)
       .join(""))
     .replace(/\u0000(\d+)\u0000/g, (_, index) => links[index]);
@@ -1086,9 +1086,10 @@ function renderSourceCards(sources) {
 
 function sourceNavigationTarget(source) {
   const path = source.path || "";
-  if (source.meeting_id || path === "wiki/registry-meetings.md") {
+  const meetingId = (["meeting", "pdf_meeting"].includes(source.entity_kind) && source.entity_id) || source.meeting_id || "";
+  if (meetingId || path === "wiki/registry-meetings.md") {
     const name = source.matched_section || (source.heading !== "meeting" ? source.heading : "") || source.title || "";
-    return { kind: "meeting", id: source.meeting_id || "", name };
+    return { kind: "meeting", id: meetingId, name };
   }
   const articleMatch = /^(?:wiki\/)?(pdf-)?article-(.+)\.md$/.exec(path);
   const articleId = source.article_id || (articleMatch
@@ -2282,7 +2283,7 @@ async function loadRegistryMeetings({ focusId = "", focusName = "" } = {}) {
   const sequence = ++state.registry.meetingRequestSequence;
   renderRegistryNotice(els.registryMeetings, "Loading meetings…");
   const params = new URLSearchParams({ page: String(state.registry.meetingPage), page_size: "20" });
-  const query = focusName || els.registryMeetingSearch.value.trim();
+  const query = focusId ? "" : focusName || els.registryMeetingSearch.value.trim();
   if (query) params.set("query", query);
   const allDates = els.registryMeetingDateRange?.value === "all";
   const includeHistory = Boolean(allDates || focusId || focusName || query);

@@ -159,6 +159,8 @@ def merge_meeting_observations(records: list[dict[str, Any]]) -> list[dict[str, 
         for field in MEETING_FIELDS:
             if field not in {"source_urls", "relevance_reason"} and not existing.get(field):
                 existing[field] = item.get(field)
+                if item.get(field) and item.get("record_reference") != existing.get("record_reference"):
+                    existing.pop("record_reference", None)
         existing["source_urls"] = list(dict.fromkeys(existing.get("source_urls", []) + item.get("source_urls", [])))
         observations = existing.get("pdf_observations", []) + item.get("pdf_observations", [])
         if observations:
@@ -166,5 +168,7 @@ def merge_meeting_observations(records: list[dict[str, Any]]) -> list[dict[str, 
             existing["source_kind"] = "pdf"
             if not existing.get("raw_date"):
                 existing["raw_date"] = observations[0].get("raw_date")
+                if existing["raw_date"] and observations[0].get("record_reference") != existing.get("record_reference"):
+                    existing.pop("record_reference", None)
             existing.setdefault("relevance", observations[0].get("relevance_reason"))
     return list(merged.values())

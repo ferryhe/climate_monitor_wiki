@@ -141,6 +141,10 @@ An observed file has these surface-specific facts:
   `candidate_sha256`, `document_id`, `excerpt`, and optional `role` (`history`
   cannot prove current retrieval). A current hit must be from the correct
   current document and its excerpt must occur in the observed approved text.
+  For the shared Dates page, the exact entity and candidate must match the
+  renderer's approved section, and the excerpt must identify that section alone.
+  A page-level match or a legacy Dates page without section bindings cannot
+  provide current Dates evidence.
   Hits preserve actual `date`, `date_kind` and `date_metadata` from the loaded
   chunk/source record; native flattened source metadata is also accepted. G1's
   content date, basis, literal evidence, precision, authority, normalization and
@@ -154,7 +158,12 @@ An observed file has these surface-specific facts:
   complete captured document inventory, including retained historical documents.
 * Chat queries also contain the actual `answer` and `citations`, each identifying
   `document_id`, `candidate_sha256`, `excerpt`, and the actual cited source's G1
-  date metadata. Citation identity/excerpt must match the current retrieved source;
+  date metadata. For Dates, capture the citation's actual entity kind/id and
+  candidate or native `published_candidate_sha256` from the response source.
+  Preserve the actual Dates citation index from the answer's sources, since
+  search rank can differ. A captured Dates answer without an observable citation
+  index cannot demonstrate which statement the source supports.
+  Citation identity/excerpt must match the current retrieved source;
   the synthesized answer need not copy that excerpt verbatim. An accessible answer with missing/wrong
   citations, a generic answer, an empty/history-only targeted retrieval, or a stale
   current document/version fails content acceptance. An absent or unqueryable

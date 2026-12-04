@@ -553,6 +553,8 @@ def test_canonical_citation_tokens_bind_ids_before_display_order(tmp_path):
     assert "unread" not in turn.final_text("Unknown [[cite:unread]].")
     assert "Citation limitation" in turn.final_text("Unknown [[cite:unread]].")
     assert turn.final_text("Legacy [3].") == "Legacy [3]."
+    assert turn.final_text("会期见来源 [1，3]。") == "会期见来源 [1, 3]。"
+    assert turn.final_text("会期见来源 [1，99]。").startswith("会期见来源 [1]。\n\nCitation limitation:")
 
 
 def test_research_state_requires_read_ids_and_preserves_real_chronology_gap(tmp_path):

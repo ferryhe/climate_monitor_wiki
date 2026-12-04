@@ -183,7 +183,7 @@ def _render_identity():
     metadata = Path(os.getenv("ARTICLE_METADATA_DIR") or root / "article_metadata")
     return {"app_commit": commit,
             "renderer": {name: _file_sha256(root / "climate_registry" / name)
-                         for name in ("publication.py", "read_api.py", "wiki.py")},
+                         for name in ("publication.py", "read_api.py", "wiki.py", "meeting_sections.py")},
             "sources_sha256": hashlib.sha256(json.dumps(source_hashes).encode()).hexdigest(),
             "annotations_sha256": annotation_catalog_fingerprint(metadata)}
 

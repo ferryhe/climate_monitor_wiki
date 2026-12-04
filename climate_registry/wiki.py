@@ -15,6 +15,7 @@ from climate_monitor.meeting_fields import key_date_label
 from .persistent import _file_sha256, _read_only_connection, _validate_database
 from .capture import article_body_markdown, article_preview
 from .read_api import RegistryNotFoundError, RegistryReader
+from .meeting_sections import meeting_wiki_section
 from .information_checks import deduplicate_pdf_occurrences, pdf_occurrence_passage_key
 
 
@@ -480,6 +481,7 @@ def _render_registry_meetings(meetings: list[dict]) -> str | None:
         return (["PDF observation: " + str(summary)] if summary else []) + [_citation(observation)]
     blocks = ["# Meetings and key dates", ""]
     for item in meetings:
+        start = len(blocks)
         if item.get("origin") == "pdf_import":
             blocks += ["## " + " ".join(str(item.get("name") or "Key date").split()), _meeting_date_text(item, "Date not provided"),
                 "Provenance: PDF observed record; " + item.get("verification_status", "unchecked")]
@@ -522,6 +524,11 @@ def _render_registry_meetings(meetings: list[dict]) -> str | None:
             for observation in item.get("pdf_observations", []):
                 blocks += observation_blocks(observation)
             blocks.append("")
+        reference = item.get("record_reference")
+        serving_id = item.get("pdf_event_id") or item.get("event_id")
+        if reference and reference["entity_id"] != serving_id:
+            reference = None
+        blocks[start:] = [*meeting_wiki_section(blocks[start], blocks[start + 1:-1], reference), ""]
     return "\n".join(blocks).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
 
 

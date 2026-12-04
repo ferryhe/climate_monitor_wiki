@@ -959,8 +959,17 @@ class SearchHit:
     reason: str
     ranked: bool = True
 
+    def preview(self, limit: int) -> str:
+        if self.chunk.date_metadata.get("entity_kind") in {"meeting", "pdf_meeting"}:
+            # The Dates title has its own label. Use the preview for the source facts.
+            body = self.chunk.markdown.partition("\n")[2]
+            return _evidence_excerpt(_strip_markdown(body), limit, citation_text=body)
+        return _evidence_excerpt(self.chunk.text, limit, citation_text=self.chunk.markdown)
+
     def to_source(self, index: int, base_url: str = "") -> dict[str, Any]:
         url = f"{base_url}/{self.chunk.path}" if base_url else self.chunk.path
+        metadata = self.chunk.date_metadata
+        event = metadata.get("entity_kind") in {"meeting", "pdf_meeting"}
         return {
             "index": index,
             "evidence_id": self.chunk.id,
@@ -975,14 +984,14 @@ class SearchHit:
                 "checked_source_provenance": self.chunk.checked_source_provenance}
                 if self.chunk.checked_source_url else {}),
             **({"score": round(self.score, 3)} if self.ranked else {}),
-            "snippet": _evidence_excerpt(
-                self.chunk.text, 420, citation_text=self.chunk.markdown
-            ),
+            "snippet": self.preview(420),
             "source_urls": self.chunk.urls[:4],
             "type": self.chunk.type,
-            "date": (self.chunk.date or "-") if self.chunk.date_metadata else self.chunk.date,
-            **self.chunk.date_metadata,
-            **({"date_kind": self.chunk.date_metadata["content_date_basis"]} if self.chunk.date_metadata else {}),
+            "date": (self.chunk.date or "-") if "content_date_basis" in metadata else self.chunk.date,
+            **metadata,
+            **({"date_kind": metadata["content_date_basis"]} if "content_date_basis" in metadata else {}),
+            **({"date_kind": "event_date", "document_id": self.chunk.path,
+                "excerpt": self.chunk.markdown} if event else {}),
             "corpus": self.chunk.corpus,
         }
 
@@ -1096,6 +1105,7 @@ class WikiKnowledgeBase:
             registry_markdown[doc.file], "wiki", path_root="wiki")
             if doc.file in registry_markdown and registry_markdown[doc.file] != doc.markdown else doc
             for doc in wiki_docs]
+        self._approved_dates = pages is not None and self.public_registry_revision is not None
         wiki_chunks = [chunk for doc in wiki_docs for chunk in self._chunk_document(doc)]
         source_chunks = [chunk for doc in source_docs for chunk in self._chunk_document(doc)]
 
@@ -1147,7 +1157,10 @@ class WikiKnowledgeBase:
         *,
         path_root: str | None = None,
     ) -> WikiDocument:
-        markdown = _normalize_text(markdown)
+        from climate_registry.meeting_sections import DATES_WIKI_PAGE, without_meeting_markers
+        dates_page = corpus == "wiki" and path.name == DATES_WIKI_PAGE
+        if not dates_page:
+            markdown = _normalize_text(markdown)
         if is_registry_runtime_path(path.name):
             markdown = merge_registry_runtime_markdown(path.name, "", markdown)
         title = _title_from_file(path)
@@ -1156,7 +1169,7 @@ class WikiKnowledgeBase:
             links = [item.replace("wiki/", "").replace(".md", "").strip() for item in LINK_RE.findall(markdown)]
             links.extend(_local_wiki_markdown_links(markdown))
             links = list(dict.fromkeys(links))
-        text = _strip_markdown(markdown)
+        text = _strip_markdown(without_meeting_markers(markdown) if dates_page else markdown)
         doc = WikiDocument(
             title=title,
             path=f"{path_root or path.parent.name}/{path.name}",
@@ -1313,6 +1326,23 @@ class WikiKnowledgeBase:
         )
 
     def _chunk_document(self, doc: WikiDocument) -> list[WikiChunk]:
+        from climate_registry.meeting_sections import DATES_WIKI_PAGE, meeting_wiki_sections, without_meeting_markers
+        if doc.corpus == "wiki" and doc.file == DATES_WIKI_PAGE:
+            chunks = []
+            preamble = re.split(r"(?m)^## (?:.+)$", doc.markdown, maxsplit=1)[0]
+            sections = [(doc.title, preamble, {})] + meeting_wiki_sections(doc.markdown)
+            for index, (heading, markdown, reference) in enumerate(sections, start=1):
+                chunk = self._build_chunk(doc, heading, without_meeting_markers(markdown).splitlines(), index)
+                if chunk is None:
+                    continue
+                if self._approved_dates and reference:
+                    # Reordering the shared Dates page cannot retarget a saved citation.
+                    chunk.id = "dates:" + reference["published_candidate_sha256"]
+                    chunk.title = heading
+                    chunk.markdown = markdown
+                    chunk.date_metadata = reference
+                chunks.append(chunk)
+            return chunks
         if (is_registry_runtime_path(doc.file) and doc.file.startswith("registry-source-observation")
                 and "## PDF report observation:" not in doc.markdown):
             return []
@@ -1680,7 +1710,8 @@ class WikiKnowledgeBase:
         deduped: list[SearchHit] = []
         seen: set[tuple[str, str]] = set()
         for hit in scored:
-            key = (hit.chunk.path, hit.chunk.heading)
+            chunk = hit.chunk
+            key = (chunk.path, chunk.id if chunk.date_metadata.get("entity_kind") in {"meeting", "pdf_meeting"} else chunk.heading)
             if key in seen:
                 continue
             seen.add(key)
@@ -2702,7 +2733,7 @@ class AgenticWikiResponder:
                 corpus = "raw source" if hit.chunk.corpus == "source" else "wiki"
                 lines.append(
                     f"- [{index}] ({corpus}) {hit.chunk.title}: "
-                    f"{_evidence_excerpt(hit.chunk.text, 240, citation_text=hit.chunk.markdown)}"
+                    f"{hit.preview(240)}"
                 )
             lines.append("")
             lines.append("Set OPENAI_API_KEY in .env to enable synthesized answers.")
@@ -2758,7 +2789,7 @@ class AgenticWikiResponder:
             corpus = "raw source" if hit.chunk.corpus == "source" else "wiki"
             lines.append(
                 f"- [{index}] ({corpus}) {hit.chunk.path} | {hit.chunk.heading}: "
-                f"{_evidence_excerpt(hit.chunk.text, 420, citation_text=hit.chunk.markdown)}"
+                f"{hit.preview(420)}"
             )
         source_hits = [hit for hit in hits[:8] if hit.chunk.corpus == "source"]
         if source_hits:
