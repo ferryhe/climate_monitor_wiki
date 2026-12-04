@@ -64,6 +64,27 @@ def _origin(url):
     return parsed.netloc
 
 
+def _directory_anchor(target):
+    fields = target["fields"]
+    return fields.get("title") in (None, "") and fields.get("anchor_text") == target["source_url"]
+
+
+def validate_overview_pairs(entries):
+    overviews = [entry for entry in entries if is_overview(entry)]
+    for entry in overviews:
+        target = entry["target"]
+        if not _directory_anchor(target):
+            continue
+        binding = target["source_binding"]
+        keys = ("article_id", "source_document_sha256", "page", "raw_url", "content_sha256")
+        if not any(not _directory_anchor(peer["target"])
+                and peer["source_identity"] == entry["source_identity"]
+                and peer["capture"]["sha256"] == entry["capture"]["sha256"]
+                and all(peer["target"]["source_binding"].get(key) == binding[key] for key in keys)
+                for peer in overviews):
+            raise ValueError("Overview directory anchor needs the same report's title anchor in the same original PDF passage")
+
+
 def validate_overview(target, entry):
     identity = entry["source_identity"]
     fields, capture = entry["public_fields"], entry["capture"]
@@ -111,10 +132,23 @@ def validate_overview(target, entry):
     overview_title, overview_url = overview[0]
     full_title, full_url = full[0]
     work_title = _title(fields["title"])
+    original = target["fields"]
+    original_title = original.get("title") or original.get("anchor_text") or ""
+    if _directory_anchor(target):
+        binding = target["source_binding"]
+        if (binding.get("occurrence_id") != target["occurrence_id"]
+                or binding.get("article_id") != target["entity_id"]
+                or binding.get("raw_url") != target["source_url"]
+                or not re.fullmatch(r"[a-f0-9]{64}", binding.get("source_document_sha256") or "")
+                or binding["source_document_sha256"] != original.get("source_document_sha256")
+                or not re.fullmatch(r"[a-f0-9]{64}", binding.get("content_sha256") or "")
+                or type(binding.get("page")) is not int or binding["page"] < 1):
+            raise ValueError("Overview directory anchor differs from its exact original PDF source binding")
+    elif _title(full_title) != _title(original_title):
+        raise ValueError("official directory full report title must match the original PDF title or title anchor")
     if (overview_url != url or full_url in {url, target["source_url"]} or _origin(full_url) != _origin(url)
             or _title(overview_title) != [*work_title, "overview"]
             or _title(full_title.split(":", 1)[0]) != work_title
-            or _title(full_title) != _title(target["fields"].get("title") or "")
             or capture["title"] != fields["title"]
             or not re.search(r"\bofficial Overview\b", fields["summary"], re.I)):
         raise ValueError("official directory must link this exact report and named Overview; summary must identify its scope")

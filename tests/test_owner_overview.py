@@ -26,7 +26,7 @@ def capture(text, url, title, time, tool):
             "text": text, "bytes_base64": base64.b64encode(data).decode(), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def manifest(tmp_path, identity, text, title, summary, passages, metadata, directory, work_title):
+def manifest(tmp_path, identity, text, title, summary, passages, metadata, directory, work_title, *, link_anchors=False):
     database = _database(tmp_path)
     attachment = identity["attachment_handoff"]
     url = attachment["source"]["requested_url"]
@@ -38,8 +38,13 @@ def manifest(tmp_path, identity, text, title, summary, passages, metadata, direc
             raw = {"title": work_title, "summary": context, "report_date": "2026-09-14",
                    "source_document_sha256": DOC, "page": 53, "raw_url": directory,
                    "summary_basis": "verbatim_pdf_article_row"}
+            if link_anchors:
+                del raw["title"]
+                raw["anchor_text"] = work_title if pos == 1 else directory
+                raw["summary"] = "Both links are from the same original passage."
+            content_sha = "1"*64 if link_anchors else str(pos)*64
             db.execute("INSERT INTO pdf_intake_article_occurrences VALUES(?,'pdf-overview',?,53,?,'2026-09-14',NULL,?,?,?)",
-                       (f"pdf-article-occurrence-{pos:024x}", DOC, directory, str(pos)*64, str(pos+2)*64, json.dumps(raw)))
+                       (f"pdf-article-occurrence-{pos:024x}", DOC, directory, content_sha, str(pos+2)*64, json.dumps(raw)))
         stage_entities(db)
     result = plan_owner_check(database, "pdf_article", "pdf-overview", with_editorial_metadata=True)
     source = capture(text, url, title, time, identity["extraction_tool"])
@@ -95,7 +100,8 @@ def handoff(url, mime, text, job, *, derived=None):
     return {**result, "handoff_id": digest(result)}
 
 
-def test_overview_requires_local_acquisition_and_exact_independent_approval(tmp_path, monkeypatch):
+@pytest.mark.parametrize("link_anchors", [False, True])
+def test_overview_requires_local_acquisition_and_exact_independent_approval(tmp_path, monkeypatch, link_anchors):
     from pypdf import __version__ as pypdf_version
     from climate_registry import owner_checks
 
@@ -113,7 +119,8 @@ def test_overview_requires_local_acquisition_and_exact_independent_approval(tmp_
     metadata = {"categories": {"Physical Risk": "Flood exposure increased."},
                 "keywords": dict.fromkeys(("flood", "exposure", "ports"), "Flood exposure increased.")}
     db, draft = manifest(tmp_path, identity, body, title, "The official Overview reports increased flood exposure.",
-                         [{"page": 1, "excerpt": "Flood exposure increased."}], metadata, directory, full_title)
+                         [{"page": 1, "excerpt": "Flood exposure increased."}], metadata, directory, full_title,
+                         link_anchors=link_anchors)
     before = db.read_bytes()
     with pytest.raises(RegistryInputError, match="original local acquisition runtime"):
         ingest_owner_check(db, draft, queue_dir=tmp_path / "queue", backup_dir=tmp_path / "backup", apply=True)
@@ -125,6 +132,28 @@ def test_overview_requires_local_acquisition_and_exact_independent_approval(tmp_
     wrong["observations"][0]["source_identity"]["directory_text"] += "\nModified directory"
     with pytest.raises(ValueError, match="identity differs"):
         validate_manifest(wrong)
+    if link_anchors:
+        wrong = deepcopy(draft)
+        wrong["observations"] = [row for row in wrong["observations"] if row["target"]["fields"]["anchor_text"] == directory]
+        with pytest.raises(ValueError, match="title anchor in the same original PDF passage"):
+            validate_manifest(wrong)
+        for key, value, error in (
+            ("page", 54, "title anchor in the same original PDF passage"),
+            ("content_sha256", "0"*64, "title anchor in the same original PDF passage"),
+            ("raw_url", "https://example.org/other", "exact original PDF source binding"),
+        ):
+            wrong = deepcopy(draft)
+            target = next(row["target"] for row in wrong["observations"] if row["target"]["fields"]["anchor_text"] == directory)
+            planned = next(row for row in wrong["plan"]["targets"] if row["occurrence_id"] == target["occurrence_id"])
+            target["source_binding"][key] = planned["source_binding"][key] = value
+            with pytest.raises(ValueError, match=error):
+                validate_manifest(wrong)
+        wrong = deepcopy(draft)
+        target = next(row["target"] for row in wrong["observations"] if row["target"]["fields"]["anchor_text"] != directory)
+        planned = next(row for row in wrong["plan"]["targets"] if row["occurrence_id"] == target["occurrence_id"])
+        target["fields"]["anchor_text"] = planned["fields"]["anchor_text"] = "A different publication"
+        with pytest.raises(ValueError, match="original PDF title or title anchor"):
+            validate_manifest(wrong)
     assert db.read_bytes() == before
 
     # Only the local I/O is stubbed here. The real U65 replay also uses owned upstream Jobs and PDF extraction.

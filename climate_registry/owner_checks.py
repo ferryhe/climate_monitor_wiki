@@ -20,7 +20,7 @@ from climate_monitor.meeting_fields import MEETING_FIELDS
 from .acquisition_review import digest, timestamp
 from .errors import RegistryBuildError, RegistryInputError, RegistryLockError
 from .information_checks import KINDS, _json, _sha
-from .owner_overview import is_overview, validate_overview, verify_archives
+from .owner_overview import is_overview, validate_overview, validate_overview_pairs, verify_archives
 from .persistent import _backup_connection, _backup_name, _exclusive_database_lock, _file_sha256, _sqlite_sidecars
 from .publication import _identity_aliases, canonical_entity, require_publication_migration, resolve_database, snapshot_entity, stage_snapshot
 
@@ -1108,6 +1108,7 @@ def validate_manifest(manifest, *, require_current_taxonomy=True, strict_date_ty
                 raise ValueError("v2 observation must explicitly include editorial_metadata or null")
         if timestamp(entry["capture"]["captured_at"]) > timestamp(manifest["checked_at"]):
             raise ValueError("source capture is later than its check")
+    validate_overview_pairs(entries)
 
 
 def _owner_database_fingerprint(database):

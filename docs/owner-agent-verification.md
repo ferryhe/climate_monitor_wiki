@@ -113,8 +113,10 @@ official Overview. The plan retains the report directory as its original URL. Pr
 `source_identity.kind: "official_report_overview"`, the shared `report_number`,
 the same-job `directory_handoff` and `directory_text`, the separate `attachment_handoff`,
 and the exact `extraction_tool` and `pypdf_version`. The directory must name the full report and
-Overview under the same document number with distinct publisher URLs. The Overview PDF must
-carry that number and identify itself in its front matter. The new v2 summary labels its scope as
+Overview under the same document number with distinct publisher URLs. The report title must match
+the original PDF title or title link. An original link whose label is only the directory URL needs
+the matching title reference from the same PDF passage in the same check.
+The Overview PDF must carry that number and identify itself in its front matter. The new v2 summary labels its scope as
 “official Overview” and supplies its literal `field_evidence.summary.supporting_passages` as
 `{"page": <PDF file page>, "excerpt": "<text>"}` entries.
 
