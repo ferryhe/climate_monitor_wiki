@@ -449,6 +449,12 @@ def _meeting_date_text(item, missing):
             f"Derivation: {derivation}. [Official session schedule]({item['deadline_derivation']['anchor_url']})"
                 if derivation else None)))
     if item.get("raw_date"):
+        if ("\n" in str(item["raw_date"]) and item.get("verification_status") == "verified"
+                and item.get("date_precision") == "day" and item.get("start_date")):
+            interval = str(item["start_date"])
+            if item.get("end_date"):
+                interval += " to " + str(item["end_date"])
+            return "Date(s): " + interval + "\n" + str(item["raw_date"])
         return str(item["raw_date"])
     dates = []
     if item.get("start_date"):
@@ -475,7 +481,7 @@ def _render_registry_meetings(meetings: list[dict]) -> str | None:
     blocks = ["# Meetings and key dates", ""]
     for item in meetings:
         if item.get("origin") == "pdf_import":
-            blocks += ["## " + str(item.get("name") or "Key date"), _meeting_date_text(item, "Date not provided"),
+            blocks += ["## " + " ".join(str(item.get("name") or "Key date").split()), _meeting_date_text(item, "Date not provided"),
                 "Provenance: PDF observed record; " + item.get("verification_status", "unchecked")]
             if item.get("owner_agent_verification"):
                 blocks.append("Public facts: owner-agent source verification; independently reviewed. Original PDF claims retain their separate disposition.")
@@ -492,7 +498,7 @@ def _render_registry_meetings(meetings: list[dict]) -> str | None:
                 blocks += observation_blocks(observation)
             blocks.append("")
         else:
-            blocks += ["## " + item["name"], "Date(s): " + str(item.get("start_date") or item.get("raw_time_text") or "Unknown"),
+            blocks += ["## " + " ".join(item["name"].split()), "Date(s): " + str(item.get("start_date") or item.get("raw_time_text") or "Unknown"),
                 item.get("relevance_reason") or "", "Status: " + str(item.get("status") or "Unknown")]
             if item.get("authority") == "human_override":
                 blocks.append("Date authority: human_override; source not verified; instruction reference: " + item["instruction_reference"])
@@ -516,7 +522,7 @@ def _render_registry_meetings(meetings: list[dict]) -> str | None:
             for observation in item.get("pdf_observations", []):
                 blocks += observation_blocks(observation)
             blocks.append("")
-    return "\n".join(blocks).rstrip("\n") + "\n"
+    return "\n".join(blocks).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
 
 
 def _registry_report_markdown(report_date: str, filename: str, report_sha256: str,

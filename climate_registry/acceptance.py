@@ -278,12 +278,13 @@ def _event_date_evidence(facts, evidence):
     for field in values:
         add(field, metadata.get(field))
     text = evidence.get("excerpt") or ""
+    name = " ".join((facts.get("name") or "").split())
     sections = re.split(r"(?m)^##\s+", text)
     if len(sections) > 1:
-        text = "\n".join(section for section in sections[1:] if section.splitlines()[0].strip() == facts.get("name"))
+        text = "\n".join(section for section in sections[1:]
+                         if section.splitlines()[0].strip() == name)
     for line in re.split(r"\n|(?<=[.!?])\s+", text):
         line = re.sub(r"^PDF observation:\s*", "", line.strip(), flags=re.I)
-        name = facts.get("name") or ""
         if name and line.casefold().startswith(name.casefold()):
             line = line[len(name):].lstrip(" .:")
         label = re.match(r"^(Date\(s\)|Start date|End date|Deadline|Date precision|Deadline type|Effective date|"
