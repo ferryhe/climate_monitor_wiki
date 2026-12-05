@@ -555,6 +555,13 @@ def _render_registry_source_observations(items: list[dict], *, reader: RegistryR
 
 
 def _meeting_date_text(item, missing):
+    if session := (item.get("owner_agent_verification") or {}).get("actual_session"):
+        return "\n".join((
+            f"Actual dates (Beijing time, day precision): {item['start_date']} to {item['end_date']}",
+            f"Source wording: {item['raw_date']}",
+            f"Original planned dates: {session['planned_start_date']} to {session['planned_end_date']}"
+            f" ([official schedule]({session['planned_source_url']}))",
+        ))
     if label := key_date_label(item):
         from climate_monitor.meeting_fields import deadline_derivation_text
         date = item.get("start_date") or item.get("deadline_date")

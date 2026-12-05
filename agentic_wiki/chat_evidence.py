@@ -837,6 +837,10 @@ class EvidenceTurn:
             "raw_time_text", "event_timezone", "location", "online_url", "status", "verification_status", "relevance_reason")
         text = "\n".join(f"{key}: {item.get(key) or 'unknown'}" +
             (" (stored approved status; not current verification)" if key == "status" else "") for key in fields)
+        if session := (item.get("owner_agent_verification") or {}).get("actual_session"):
+            text += (f"\nActual dates use Beijing time at day precision."
+                f"\nOriginal planned dates: {session['planned_start_date']} to {session['planned_end_date']}."
+                f" Official schedule: {session['planned_source_url']}")
         if label := key_date_label(item):
             text = f"{label}: {item.get('start_date') or item['deadline_date']}\n" + text
         if basis := deadline_derivation_text(item):

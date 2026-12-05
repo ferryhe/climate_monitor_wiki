@@ -2351,9 +2351,13 @@ async function loadRegistryMeetings({ focusId = "", focusName = "" } = {}) {
         const eventEndBound = registryDateEndBound(eventEnd, item.date_precision);
         const isPast = eventEndBound && eventEndBound < new Date().toISOString().slice(0, 10);
         const displayStatus = isPast && item.status === "scheduled" ? "Past" : item.status;
-        const separateDateEvidence = item.deadline_derivation || item.owner_agent_verification?.official_version_origin;
-        const values = { [keyDateLabel || "Date(s)"]: meetingDerivedDeadline(item) || (separateDateEvidence && item.start_date) ||
+        const session = item.owner_agent_verification?.actual_session;
+        const separateDateEvidence = session || item.deadline_derivation || item.owner_agent_verification?.official_version_origin;
+        const values = { [keyDateLabel || (session ? "Actual dates (Beijing time)" : "Date(s)")]:
+          (session && [item.start_date, item.end_date].filter(Boolean).join(" through ")) ||
+          meetingDerivedDeadline(item) || (separateDateEvidence && item.start_date) ||
           item.raw_date || partialDateText || [item.start_date, item.end_date].filter(Boolean).join(" through ") || item.deadline_date,
+          "Original planned dates": session && [session.planned_start_date, session.planned_end_date].join(" through "),
           "Source wording": separateDateEvidence && item.raw_date,
           "Time": item.raw_time_text === partialDateText ? "" : item.raw_time_text,
           "Timezone": item.event_timezone || item.timezone, "Host": item.organizer,
@@ -2366,11 +2370,13 @@ async function loadRegistryMeetings({ focusId = "", focusName = "" } = {}) {
         body.append(fields);
         const checkedSourceUrl = reviewedCheckedSourceUrl(item);
         const originalSourceUrl = safeSourceUrl(item.original_source_url || item.owner_agent_verification?.source_url);
-        const urls = [...new Set([...(item.source_urls || []), ...(item.sources || []).map((source) => source.source_url), item.online_url, item.deadline_derivation?.anchor_url])];
+        const urls = [...new Set([...(item.source_urls || []), ...(item.sources || []).map((source) => source.source_url),
+          item.online_url, item.deadline_derivation?.anchor_url, session?.planned_source_url, session && originalSourceUrl])];
         urls.forEach((url) => {
           const safe = safeSourceUrl(url);
           if (!safe) return;
-          const label = checkedSourceUrl && safe === checkedSourceUrl ? "Open checked source"
+          const label = session && safe === session.planned_source_url ? "Official schedule"
+            : checkedSourceUrl && safe === checkedSourceUrl ? "Open checked source"
             : checkedSourceUrl && originalSourceUrl && safe === originalSourceUrl ? "Original source link (provenance)" : url;
           const link = registryElement("a", "registry-source-link", label);
           link.href = safe; link.target = "_blank"; link.rel = "noopener noreferrer";
@@ -3138,20 +3144,27 @@ async function loadImportedRegistryReport(documentId, page = 1) {
       block.append(summary);
       const body = registryElement("div", "meeting-entry__body");
       const values = registryElement("dl", "detail-meta");
-      const separateDateEvidence = item.deadline_derivation || item.owner_agent_verification?.official_version_origin;
+      const session = item.owner_agent_verification?.actual_session;
+      const separateDateEvidence = session || item.deadline_derivation || item.owner_agent_verification?.official_version_origin;
       Object.entries({ "Kind": keyDateLabel ? "" : item.kind,
-        [keyDateLabel || "Date(s)"]: meetingDerivedDeadline(item) || (separateDateEvidence && item.start_date) ||
+        [keyDateLabel || (session ? "Actual dates (Beijing time)" : "Date(s)")]:
+          (session && [item.start_date, item.end_date].filter(Boolean).join(" through ")) ||
+          meetingDerivedDeadline(item) || (separateDateEvidence && item.start_date) ||
           item.raw_date || [item.start_date, item.end_date].filter(Boolean).join(" through ") || item.deadline_date,
+        "Original planned dates": session && [session.planned_start_date, session.planned_end_date].join(" through "),
         "Source wording": separateDateEvidence && item.raw_date,
         "Host": item.organizer || (!keyDateLabel && item.publisher), "Relevance": item.relevance || item.relevance_reason,
         "Location": item.location }).forEach(([label, value]) => {
         if (value) values.append(registryElement("dt", "", label), registryElement("dd", "", value));
       });
       body.append(values);
-      [...new Set([...(item.source_urls || []), item.online_url, item.deadline_derivation?.anchor_url])].forEach((url) => {
+      [...new Set([...(item.source_urls || []), item.online_url, item.deadline_derivation?.anchor_url,
+        session?.planned_source_url, session && item.original_source_url])].forEach((url) => {
         const safe = safeSourceUrl(url);
         if (!safe) return;
-        const link = registryElement("a", "registry-source-link", url);
+        const label = session && safe === session.planned_source_url ? "Official schedule"
+          : session && safe === item.original_source_url ? "Original source link (provenance)" : url;
+        const link = registryElement("a", "registry-source-link", label);
         link.href = safe; link.target = "_blank"; link.rel = "noopener noreferrer";
         body.append(link);
       });

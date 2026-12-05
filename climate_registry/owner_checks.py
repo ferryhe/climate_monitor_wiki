@@ -20,6 +20,7 @@ from climate_monitor.meeting_fields import MEETING_FIELDS
 from .acquisition_review import digest, timestamp
 from .errors import RegistryBuildError, RegistryInputError, RegistryLockError
 from .information_checks import KINDS, _json, _sha
+from .owner_meeting_followup import IPCC_RESUMPTION, verify_ipcc_resumption
 from .owner_overview import is_overview, validate_overview, validate_overview_pairs, verify_archives
 from .persistent import _backup_connection, _backup_name, _exclusive_database_lock, _file_sha256, _sqlite_sidecars
 from .publication import _identity_aliases, canonical_entity, require_publication_migration, resolve_database, snapshot_entity, stage_snapshot
@@ -31,6 +32,7 @@ REVIEW_VERSION = "owner-agent-information-review.v1"
 EDITORIAL_REVIEW_VERSION = "owner-agent-information-review.v2"
 EDITORIAL_BASIS = "source_capture_editorial_classification"
 SCHEDULE_REVIEW_BASIS = "same_event_published_schedule"
+CONSULTATION_YEAR_END_BASIS = "same_consultation_year_end"
 
 
 def _nonempty(value):
@@ -812,6 +814,100 @@ def _native_meeting_schedule_evidence(target, fields, evidence, capture):
     return all(any(excerpt in paragraph for paragraph in after_schedule) for excerpt in excerpts)
 
 
+def _competing_consultation_deadline(lines, name, excerpt, context_index, expected_date):
+    from climate_monitor.meetings import _SCHEDULE_CLOCK
+    from climate_monitor.pdf_intake import _MONTH
+
+    end = next((index for index in range(context_index + 1, len(lines))
+                if re.fullmatch(r"About .+|Contact Us|Related (?:events|resources)", lines[index], re.I)), len(lines))
+    association = re.compile(rf"\b(?:this|the) consultation\b|(?<!\w){re.escape(name)}(?!\w)", re.I)
+    cutoff = re.compile(
+        r"\b(?:deadlines?|cut[ -]?off|last (?:day|date)|clos(?:es|ed|ing)|extend(?:ed|s|ing)?|extension|reopen(?:ed|ing)?|"
+        r"postponed?|rescheduled?|cancelled|canceled|deferred)\b|"
+        r"\b(?:open|respond|submit)\b[^.;!?]*\b(?:by|until|through|no later than)\b|"
+        r"\b(?:responses?|submissions?|questionnaire)\s+(?:(?:is|are|will be|must be)\s+)?"
+        r"(?:(?:accepted|received|submitted|available)\s+)?(?:by|until|through|due|no later than)\b", re.I)
+    zone = r"UTC|GMT|CET|CEST|EST|EDT|PST|PDT"
+    precision = re.compile(rf"\b(?:{_SCHEDULE_CLOCK}|\d{{1,2}}\s*[ap]\.?m\.?|noon|midnight|"
+                           rf"end of day|(?-i:{zone}))\b", re.I)
+    month, day, year = rf"{_MONTH}\.?(?=\W|$)", r"\d{1,2}(?:st|nd|rd|th)?", r"20\d{2}"
+    date_literal = (rf"(?:{year}-\d{{2}}-\d{{2}}(?=\b|T\d)|\d{{1,2}}[/.]\d{{1,2}}[/.]{year}\b|"
+                    rf"{day}[ -]{month}(?:(?:,?\s+|-){year})?\b|"
+                    rf"{month}\s+(?:{year}|{day}(?:,?\s+{year})?)\b)")
+    calendar = re.compile(rf"\b{date_literal}", re.I)
+    other_event = r"(?:webinar|conference|workshop|summit|briefing)"
+    named_event = rf"(?:the )?(?:(?-i:[A-Z][\w'’&-]*) )+{other_event}"
+    clock = rf"{_SCHEDULE_CLOCK}(?: (?:{zone}))?"
+    when = rf"(?:(?:on )?{date_literal}(?:,? at {clock})?|at {clock}(?: on {date_literal})?)"
+    separate_event = re.compile(
+        rf"(?:{named_event} (?:starts?|begins?|takes? place|will be held|registration closes) {when}|"
+        rf"For {named_event}, registration closes {when}|"
+        rf"(?:the )?(?:registration )?deadline for {named_event} is {when})\.?", re.I)
+    result_release = re.compile(
+        rf"Following the consultation, [^,.;]+ will (?:publish|release) (?:the )?(?:findings|results)"
+        rf" on {date_literal}(?: at {_SCHEDULE_CLOCK} (?:UTC|GMT))?\.?", re.I)
+    for index, line in enumerate(lines):
+        if index == context_index or line == excerpt:
+            continue
+        for clause in re.split(r"(?<=[.!?])\s+(?=[A-Z])|;\s*|,\s+(?i:and|but|while)\s+", line):
+            associated = association.search(clause)
+            if (not associated and separate_event.fullmatch(clause)) or result_release.fullmatch(clause):
+                continue
+            if cutoff.search(clause):
+                return True
+            if not (associated or index < end or re.match(r"(?:Update|Correction):", clause, re.I)):
+                continue
+            # A stated date can change the deadline even without a deadline verb.
+            if precision.search(clause) or any(
+                    _dates(literal.replace(".", "") if re.search(r"[A-Za-z]", literal) else literal,
+                           strict=True)["start_date"] != expected_date for literal in calendar.findall(clause)):
+                return True
+    return False
+
+
+def _pdf_consultation_year_end(target, fields, evidence, capture):
+    keys = {"name", "event_type", "deadline_type", "deadline_date", "date_precision"}
+    if (target.get("entity_kind") != "pdf_meeting" or target.get("check_kind") != "meetings"
+            or not target["source_url"] or capture["final_url"] != target["source_url"]
+            or set(fields) != keys or fields["event_type"] != "deadline"
+            or fields["deadline_type"] != "consultation" or fields["date_precision"] != "day"):
+        raise ValueError("year-end evidence applies only to an exact-source PDF consultation deadline")
+
+    proof = evidence["deadline_date"]
+    excerpt, context = proof["excerpt"], proof["record_context"]
+    day = re.fullmatch(r"Access the consultation questionnaire until (31 December)", excerpt)
+    year = re.fullmatch(r"The consultation will remain open until the end of (20\d{2})\.", context)
+    name = fields["name"]
+    lines = capture["text"].splitlines()
+    # shortcut: this published single-consultation layout only, until another layout has literal same-record evidence.
+    headings = ("Have your say", "What is being reviewed?", "Who should participate in the consultation?", "Timeline")
+    if (not day or not year or not _nonempty(name) or len(lines) < 7
+            or lines[0] != headings[0] or lines[2] != excerpt or lines[3] != headings[1]
+            or any(lines.count(heading) != 1 for heading in headings) or lines.count(context) != 1):
+        raise ValueError("year-end deadline lacks the two exact statements in one consultation")
+    participants, timeline = (lines.index(heading) for heading in headings[2:])
+    context_index = timeline + 1
+    subject = re.match(rf"[^.]+ is inviting feedback on (?:the )?{re.escape(name)}\b[^.]*\.", lines[1])
+    response = lines[context_index + 1] if context_index + 1 < len(lines) else ""
+    if (not subject or evidence["name"]["excerpt"] not in subject[0]
+            or not 3 < participants < timeline or lines[context_index:context_index + 1] != [context]
+            or not re.search(rf"\bThe feedback will inform the further development of (?:the )?{re.escape(name)}\b", response)
+            or any(not (line.startswith("- ") or line.endswith((".", ":")) or line == headings[2])
+                   for line in lines[4:timeline])
+            or re.search(r"\bis inviting feedback\b",
+                         "\n".join(lines[4:timeline]), re.I)
+            or len(re.findall(r"\bthe consultation will remain open until\b", capture["text"], re.I)) != 1):
+        raise ValueError("year-end deadline statements must describe the same named consultation")
+    if any((evidence[key]["excerpt"], evidence[key]["record_context"]) != (excerpt, context)
+           for key in keys - {"name", "deadline_date"}):
+        raise ValueError("normalized consultation fields need the same deadline proof")
+    dates = _dates(f"{day[1]} {year[1]}", strict=True)
+    if fields["deadline_date"] != dates["start_date"]:
+        raise ValueError("consultation deadline differs from the two source statements")
+    if _competing_consultation_deadline(lines, name, excerpt, context_index, dates["start_date"]):
+        raise ValueError("year-end deadline has competing cutoff or more precise timing evidence")
+
+
 def validate_observation(target, entry, *, publication_date_only=False, date_fields_only=False, activity_dates_only=False, strict_date_types=False, strict_ranges=False):
 
     """Validate actual archived UTF-8 tool output and literal public field scope.
@@ -838,6 +934,9 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
             raise ValueError("official Overview source representation applies only to the article body")
         validate_overview(target, entry)
     linked_version = None
+    ipcc_resumption = isinstance(identity, dict) and identity.get("kind") == IPCC_RESUMPTION
+    if ipcc_resumption and date_only:
+        raise ValueError("resumed IPCC session dates require a PDF meeting review")
     relative_deadline = isinstance(identity, dict) and identity.get("kind") == "relative_cma_deadline"
     if isinstance(identity, dict) and identity.get("kind") == "official_version_link":
         if (date_only or target.get("entity_kind") != "pdf_meeting" or target.get("check_kind") != "meetings"
@@ -854,7 +953,7 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
         and target.get("check_kind") == "meetings" and target.get("source_url") == ""
         and not target["fields"].get("source_urls"))
     if (capture["requested_url"] != target["source_url"] and not date_only
-            and not source_less_pdf_meeting and not linked_version and not review_overview):
+            and not source_less_pdf_meeting and not linked_version and not review_overview and not ipcc_resumption):
         raise ValueError("capture requested URL differs from observation")
     _url(capture["requested_url"]); _url(capture["final_url"])
     timestamp(capture["captured_at"])
@@ -928,6 +1027,7 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
             raise ValueError("activity date scope requires exactly activity_dates")
     if not isinstance(fields, dict) or set(fields) - allowed or set(evidence) != set(fields):
         raise ValueError("unsupported public field scope")
+    actual_session = verify_ipcc_resumption(target, entry, _dates) if ipcc_resumption else None
     access = entry.get("access_status")
     if access not in {"accessible", "unavailable", "failed"} or fields and access != "accessible":
         raise ValueError("unsupported source access cannot establish public facts")
@@ -936,6 +1036,9 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
     calendar_action_labels = {"name", "event_type", "deadline_type"} if calendar_action else set()
     pdf_key_date = kind == "meetings" and target["entity_kind"] == "pdf_meeting" and (
         fields.get("event_type") == "effective_date" or fields.get("deadline_type") == "submission")
+    deadline_proof = evidence.get("deadline_date")
+    consultation_year_end = (isinstance(deadline_proof, dict)
+        and deadline_proof.get("date_basis") == CONSULTATION_YEAR_END_BASIS)
     review_schedule = "schedule_review" in entry
     if review_schedule:
         proposal = entry["schedule_review"]
@@ -954,12 +1057,19 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
         excerpt = proof.get("excerpt")
         if not _nonempty(excerpt) or excerpt not in text or proof.get("value") != value or not _nonempty(proof.get("record_context")) or proof["record_context"] not in text:
             raise ValueError("public field lacks literal record-specific capture evidence: " + key)
+        if actual_session:
+            # The common source sentence supports the bounded set of normalized public fields.
+            if not proof["record_context"].startswith(fields["raw_date"] + "，政府间气候变化专门委员会（IPCC）") or excerpt not in proof["record_context"]:
+                raise ValueError("public IPCC fields must cite the same participant report sentence")
+            continue
         if key == "activity_dates" and activity_dates_only:
             from .owner_dates import validate_activity_dates
             validate_activity_dates(value, entry)
         elif (linked_version and key in {"start_date", "date_precision"}
                 or relative_deadline and key in {"deadline_date", "date_precision"}):
             continue  # The two-source date proof is checked below.
+        elif consultation_year_end and key in {"deadline_date", "date_precision", "event_type", "deadline_type"}:
+            continue  # The literal fields share the deadline proof checked below.
         elif key in {"start_date", "end_date", "date_precision", "deadline_date", "publication_date", "updated_date", "revision_date"}:
             scalar_date = key in {"publication_date", "deadline_date", "updated_date", "revision_date"}
             if strict_ranges and date_only and scalar_date:
@@ -1011,6 +1121,8 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
             continue
         elif not _nonempty(value) or value.casefold() not in excerpt.casefold():
             raise ValueError("public text must be an exact source excerpt: " + key)
+    if consultation_year_end:
+        _pdf_consultation_year_end(target, fields, evidence, capture)
     deadline_derivation = _pdf_cma_deadline_derivation(target, entry, fields, evidence) if relative_deadline else None
     if calendar_action and fields:
         from climate_monitor.edition6_calendar_actions import validate_owner_action
@@ -1031,7 +1143,7 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
                     raise ValueError("unsupported normalized meeting value: " + key)
             if target["entity_kind"] == "meeting" and not all(fields.get(key) for key in ("event_type", "status")):
                 raise ValueError("native meeting scope needs supported event_type and status")
-            if fields.get("start_date") and not linked_version:
+            if fields.get("start_date") and not linked_version and not actual_session:
                 dates = _dates(evidence["start_date"]["excerpt"], strict=strict_ranges)
                 if fields.get("end_date") != dates["end_date"] or fields.get("date_precision") != dates["date_precision"]:
                     raise ValueError("public meeting interval must retain the explicit source bounds")
@@ -1047,6 +1159,7 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
         return {"public_fields": fields, "original_verification_status": original, "excluded_fields": excluded,
             "verification_status": "unchecked", scope: True}
     return {"public_fields": fields, "original_verification_status": original, "excluded_fields": excluded,
+        **({"actual_session": actual_session} if actual_session else {}),
         "verification_status": "verified" if fields else "conflict" if original == "conflict" else "unchecked"}
 
 
@@ -1108,6 +1221,11 @@ def validate_manifest(manifest, *, require_current_taxonomy=True, strict_date_ty
                 raise ValueError("v2 observation must explicitly include editorial_metadata or null")
         if timestamp(entry["capture"]["captured_at"]) > timestamp(manifest["checked_at"]):
             raise ValueError("source capture is later than its check")
+        source_identity = entry.get("source_identity")
+        if isinstance(source_identity, dict) and source_identity.get("kind") == IPCC_RESUMPTION:
+            for role in ("original_capture", "schedule_capture"):
+                if timestamp(source_identity[role]["captured_at"]) > timestamp(manifest["checked_at"]):
+                    raise ValueError("resumed IPCC session supporting capture is later than its check")
     validate_overview_pairs(entries)
 
 
