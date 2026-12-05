@@ -79,10 +79,38 @@ class ResponseFrames:
         return token
 
 
-def window(question, now, *, knowledge_time=True):
+def window(question, now, *, knowledge_time=True, single_publication_date=False):
     """Knowledge observations end at as-of; explicit event dates can be future."""
     local = now.astimezone(ZONE)
     dates = ISO_DATES.findall(question)
+    open_start = None
+    open_end = None
+    inclusive_end = False
+    if single_publication_date and len(dates) == 1:
+        range_start = re.search(r"\b(on\s+or\s+before|on\s+or\s+after|since|after|from|before)\s+" + re.escape(dates[0]) + r"\b", question, re.I)
+        if range_start:
+            boundary = datetime.fromisoformat(dates[0]).date()
+            modifier = " ".join(range_start[1].lower().split())
+            if modifier in {"before", "on or before"}:
+                open_end = boundary
+                inclusive_end = modifier == "on or before"
+            else:
+                open_start = boundary
+                if modifier == "after":
+                    open_start += timedelta(days=1)
+        else:
+            dates = [dates[0], dates[0]]
+    if single_publication_date and len(dates) == 2:
+        bounds = re.findall(r"\b(on\s+or\s+before|on\s+or\s+after|before|after)\s+(\d{4}-\d{2}-\d{2})\b", question, re.I)
+        lower = [(" ".join(word.lower().split()), value) for word, value in bounds if "after" in word.lower()]
+        upper = [(" ".join(word.lower().split()), value) for word, value in bounds if "before" in word.lower()]
+        if len(bounds) == 2 and len(lower) == len(upper) == 1:
+            try:
+                first = datetime.fromisoformat(lower[0][1]).date() + timedelta(days=lower[0][0] == "after")
+                last = datetime.fromisoformat(upper[0][1]).date() - timedelta(days=upper[0][0] == "before")
+            except (ValueError, OverflowError) as exc:
+                raise ValueError("Please provide a valid date range.") from exc
+            dates = [first.isoformat(), last.isoformat()]
     period = re.search(r"\b(last|past)\s+\d+\s+(months?|quarters?|years?)\b", question, re.I)
     if period and len(dates) != 2:
         raise ValueError(f"Please provide explicit start and end dates for '{period[0]}'; calendar-month periods need date endpoints.")
@@ -90,6 +118,17 @@ def window(question, now, *, knowledge_time=True):
     count = min(366, max(1, int(days[1]) * (7 if days[2].lower().startswith("week") else 1))) if days else 14
     start = datetime.combine(local.date() - timedelta(days=count - 1), day_time.min, ZONE)
     end = local
+    if open_end is not None:
+        start = datetime.min.replace(tzinfo=ZONE)
+        try:
+            limit = datetime.combine(open_end, day_time.max if inclusive_end else day_time.min, ZONE)
+            end = min(local, limit if inclusive_end else limit - timedelta(microseconds=1))
+        except OverflowError as exc:
+            raise ValueError("Please provide a valid date range.") from exc
+    if open_start is not None:
+        start = datetime.combine(open_start, day_time.min, ZONE)
+        if start > end:
+            raise ValueError("Please provide a valid date range ending no later than the as-of date.")
     if len(dates) == 2:
         start = datetime.combine(datetime.fromisoformat(dates[0]).date(), day_time.min, ZONE)
         end = datetime.combine(datetime.fromisoformat(dates[1]).date() + timedelta(days=1), day_time.min, ZONE) - timedelta(microseconds=1)
@@ -231,6 +270,8 @@ def visible_source_order(text, entries):
 
 
 def article_text(detail, facts):
+    from climate_registry.wiki import public_article_dates
+    detail = public_article_dates(detail)
     text = "\n".join(f"{key}: {detail.get(key) or 'unknown'}" for key in ("publisher", "author", "publication_date", "updated_date", "revision_date", "summary", "categories", "keywords"))
     for field in ("publication_date", "updated_date", "revision_date"):
         if detail.get(field):
@@ -422,13 +463,23 @@ class EvidenceTurn:
     def research_remaining(self):
         return max(0, self.remaining() - (0 if self.source_only else FINAL_RESERVE_SECONDS))
 
+    def wiki_chunk_document(self, chunk, document=None):
+        document = document or next((doc for doc in [*self.owner.responder.kb.documents, *getattr(self.owner.responder.kb, "source_documents", [])]
+            if doc.path == chunk.path), None)
+        position = getattr(chunk, "layer_index", None)
+        if document and getattr(document, "layers", None):
+            if position is None or not 0 <= position < len(document.layers):
+                return None
+            return document.layers[position]
+        return document if position is None else None
+
     def wiki_source_urls(self, item, chunk, document=None):
         checked = reviewed_checked_source_url(item)
         if checked:
             return [checked]
         urls = item.get("source_urls") or [item.get("url", "")]
         if not self.source_only and chunk.corpus == "wiki":
-            document = document or next((doc for doc in self.owner.responder.kb.documents if doc.path == chunk.path), None)
+            document = self.wiki_chunk_document(chunk, document)
             # Only the explicit canonical field in a standalone article identifies its original page.
             if document and Path(chunk.path).name.startswith(("article-", "pdf-article-")):
                 canonical = re.search(r"^Canonical article:\s*\[[^\]]*\]\((https?://[^)\s]+)\)", document.markdown, re.M)
@@ -527,15 +578,22 @@ class EvidenceTurn:
         if article_id or (kind == "wiki" and "content_date_basis" in item):
             from climate_registry.article_dates import CONTENT_DATE_FIELDS
             source.update({key: item[key] for key in CONTENT_DATE_FIELDS if key in item})
-            source.update({key: item[key] for key in ("publication_date", "content_version_id", "published_candidate_sha256") if key in item})
+            source.update({key: item[key] for key in ("publication_date", "publication_date_evidence", "content_version_id", "published_candidate_sha256") if key in item})
             source["date_kind"] = item.get("content_date_basis") or source["date_kind"]
             if "content_date" in item:
                 source["date"] = item["content_date"] or "-"
+        if article_id or (kind == "wiki" and "content_date_basis" in item):
+            from climate_registry.wiki import public_article_dates
+            source = public_article_dates(source)
         source["verification_status"] = item.get("verification_status")
         if item.get("authority") == "human_override":
             source.update(authority="human_override", instruction_reference=item.get("instruction_reference"))
         document = next((doc for doc in [*self.owner.responder.kb.documents, *self.owner.responder.kb.source_documents]
             if doc.path == source["path"] or "wiki/" + doc.path == source["path"]), None)
+        if kind == "wiki" and stable:
+            chunk = next((row for row in self.owner.responder.kb.chunks if row.id == stable), None)
+            if chunk is not None:
+                document = self.wiki_chunk_document(chunk, document)
         heading = re.search(r"^#\s+(.+)$", document.markdown, re.M) if document else None
         source["document_title"] = heading[1][:300] if heading else source["title"]
         if candidate:
@@ -1021,24 +1079,25 @@ class EvidenceTurn:
             return result
         if target == "recent_articles" or (target == "auto" and RECENT.search(query)):
             self.recent_scanned = True
+            basis = article_time_basis(self.question)
             try:
-                start, end = window(self.question, self.now)
+                start, end = window(self.question, self.now, single_publication_date=basis == "publication")
             except ValueError as exc:
                 if self.source_only:
                     self.clarification = True
                 self.notes.append(str(exc))
                 return result
-            basis = article_time_basis(self.question)
             field_label = {"system_records": "first_ingested_at / substantive_updated_at (system records)",
                 "first_added": "first_ingested_at (system collection into knowledge base)",
                 "publication": "publication_date (source publication)", "content_updates": "content_date (complete approved source update)",
                 "added_or_content": "first_ingested_at or complete approved content_date"}[basis]
-            self.notes.append(f"Article time window ({field_label}): {start.isoformat()} through {end.isoformat()} (America/New_York); source content dates and system record times are separate.")
+            start_label = "unbounded" if start.year == 1 else start.isoformat()
+            self.notes.append(f"Article time window ({field_label}): {start_label} through {end.isoformat()} (America/New_York); source content dates and system record times are separate.")
             try:
                 reader = self.reader()
                 with reader.public_snapshot(direct=True):
                     chronology = reader.knowledge_chronology()
-                    selected, unknown, page = [], [], 1
+                    selected, unknown, possible, page = [], [], [], 1
                     def select(item, kind):
                         facts = chronology.get("article:" + item["article_id"], {})
                         times = article_window_times(item, facts, basis)
@@ -1049,6 +1108,20 @@ class EvidenceTurn:
                         else:
                             matches = any(at and (start.date() <= at.date() <= end.date()
                                 if basis in {"content_updates", "publication"} else start <= at <= end) for at in times)
+                        precision = (item.get("publication_date_evidence") or {}).get("source_date_precision") if basis == "publication" else item.get("content_date_precision")
+                        if basis in {"publication", "content_updates", "added_or_content"} and precision == "month":
+                            value = item.get("publication_date") if basis == "publication" else item.get("content_date")
+                            if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-15", value):
+                                from climate_monitor.meetings import _date_bounds
+                                month_start = _date_bounds(value[:7], "month", end=False)
+                                month_end = _date_bounds(value[:7], "month", end=True)
+                                first_added = basis == "added_or_content" and times and times[0] and start <= times[0] <= end
+                                overlap = month_start <= end.date() and start.date() <= month_end
+                                contains = start.date() <= month_start and month_end <= end.date()
+                                has_source_date = bool(times[1:] and any(times[1:])) if basis == "added_or_content" else bool(any(times))
+                                if overlap and not contains and not first_added and has_source_date:
+                                    possible.append((item, facts, kind))
+                                matches = bool(first_added or (contains and has_source_date))
                         if matches:
                             selected.append((item, facts, kind))
                         elif not any(times):
@@ -1073,6 +1146,8 @@ class EvidenceTurn:
                             self.notes.append("PDF article scan budget reached; coverage is incomplete.")
                     except Exception as exc:
                         self.notes.append(f"PDF article data unavailable ({type(exc).__name__}); coverage is incomplete.")
+                    if possible:
+                        self.notes.append(f"{len(possible)} additional records have only month-level dates overlapping part of this window; their publication within the requested dates cannot be confirmed.")
                     if unknown:
                         label = "no applicable " + field_label if basis in {"content_updates", "publication"} else "unknown added/material-update time (system-added / complete source-content basis)"
                         self.notes.append(f"{len(unknown)} scanned article/PDF record rows have {label}; records can share article IDs, so this is not a unique-article count. last_seen, collection and publication dates do not establish when a record entered this knowledge base. System operations, refetches and unbound source labels do not establish content updates.")
@@ -1087,7 +1162,7 @@ class EvidenceTurn:
                         self.notes.append(f"Showing 8 of {len(selected)} confirmed recent items; answer coverage is incomplete.")
                     from .wiki_agent import _tokens
                     words = set(_tokens(query)) - {"summarize", "explain", "reports", "report", "articles", "article", "content", "contents", "added", "materially", "updated", "recent", "recently", "new", "newly", "was", "last", "days", "first", "ingested", "first-ingested", "time", "publication", "date", "committee", "findings", "relevance", "sources", "include", "separately", "this", "that", "climate"}
-                    words -= {"knowledge", "base", "knowledge-base", "record", "records", "system", "published", "source", "publisher"}
+                    words -= {"knowledge", "base", "knowledge-base", "record", "records", "system", "published", "source", "publisher", "since", "after", "before", "from", "on", "or", "to"}
                     words = {word for word in words if not any(character.isdigit() for character in word) and word != "were"}
                     if not re.search(r"[a-z]{2,}", query, re.I):
                         words = set()
@@ -1218,8 +1293,12 @@ class EvidenceTurn:
                 item["score"] = source["score"]
             else:
                 item.pop("score", None)
-            document = next((doc for doc in [*self.owner.responder.kb.documents, *self.owner.responder.kb.source_documents]
-                if doc.path == chunk.path), None)
+            document = self.wiki_chunk_document(chunk)
+            if getattr(chunk, "layer_index", None) is not None and document is None:
+                return {"status": "unavailable", "reason": "The cited source layer is unavailable; do not reuse cached snippets."}
+            for field in ("published_candidate_sha256", "content_version_id", "canonical_url"):
+                if source.get(field) and source[field] != item.get(field):
+                    return {"status": "unavailable", "reason": "The cited source version has changed; do not reuse cached snippets."}
             if item.get("entity_kind") in {"meeting", "pdf_meeting"}:
                 limit = MAX_TEXT - self.chars if self.source_only else MAX_TEXT // 2 - self.chars
                 if limit <= 0:
@@ -1232,6 +1311,12 @@ class EvidenceTurn:
             body = document.markdown if document else chunk.markdown or chunk.text
             original_body = body
             version = re.search(r"^Registry content version:\s*(\S+)", body, re.M)
+            recorded_version = chunk.date_metadata.get("content_version_id")
+            if recorded_version and version and recorded_version != version[1]:
+                return {"status": "unavailable", "reason": "The cited source version is inconsistent; do not reuse cached snippets."}
+            version_id = recorded_version or (version[1] if version else None)
+            if source.get("version") and source["version"] != version_id:
+                return {"status": "unavailable", "reason": "The cited source version has changed; do not reuse cached snippets."}
             full_text = self.source_only or re.search(r"\b(full|entire|verbatim)\b", self.question, re.I)
             if not full_text:
                 single_article = Path(chunk.path).name.startswith(("article-", "pdf-article-")) or re.search(r"^Canonical article:", original_body, re.M)
@@ -1247,8 +1332,8 @@ class EvidenceTurn:
             limit = MAX_TEXT - self.chars if full_text else min(3000, MAX_TEXT - self.chars)
             text = web_excerpt(body, focus or self.question, limit)
             item["truncated"] = len(text) < len(original_body)
-            return self.add(item, kind="wiki", text=text, urls=self.wiki_source_urls(item, chunk, document),
-                version=version[1] if version else None, expand=True, refocus=bool(focus))
+            return self.add(item, kind="wiki", text=text, urls=self.wiki_source_urls(item, chunk),
+                version=version_id, expand=True, refocus=bool(focus))
         if kind in {"article", "pdf_article"}:
             reader = self.reader()
             with reader.public_snapshot(direct=True):

@@ -106,13 +106,123 @@ def _registry_article_has_renderable_content(article: dict) -> bool:
     )
 
 
+def public_date(value, precision):
+    if precision == "month" and isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-15", value):
+        return value[:7]
+    return value
+
+
+def public_date_evidence(evidence):
+    if not isinstance(evidence, dict):
+        return evidence
+    precision = evidence.get("source_date_precision", evidence.get("date_precision"))
+    return {key: public_date(value, precision) if key in {"value", "new_value"} else value
+        for key, value in evidence.items()}
+
+
+def public_article_dates(record: dict) -> dict:
+    """Return public date fields without exposing month-midpoint sort keys."""
+    result = dict(record)
+    for field in ("publication_date", "updated_date", "revision_date", "content_date"):
+        evidence = result.get(field + "_evidence") or {}
+        if field + "_evidence" in result:
+            result[field + "_evidence"] = public_date_evidence(result[field + "_evidence"])
+        precision = result.get("content_date_precision") if field == "content_date" else evidence.get("source_date_precision", evidence.get("date_precision"))
+        value = result.get(field)
+        display = public_date(value, precision)
+        if display != value:
+            result[field] = display
+            if field == "publication_date" and result.get("date") == value and not result.get("content_date"):
+                result["date"] = display
+            if field == "content_date":
+                for label in ("date", "display_date"):
+                    if result.get(label) == value:
+                        result[label] = display
+    overrides = result.get("manual_date_overrides")
+    if isinstance(overrides, dict):
+        projected = {}
+        for field, decision in overrides.items():
+            if not isinstance(decision, dict):
+                projected[field] = decision
+                continue
+            proof = decision.get("evidence")
+            precision = proof.get("source_date_precision", proof.get("date_precision")) if isinstance(proof, dict) else None
+            updated = dict(decision)
+            # Older decisions do not bind old_value to its own date precision.
+            old = updated.get("old_value")
+            if (field in {"publication_date", "updated_date", "revision_date"}
+                    and isinstance(old, str) and re.fullmatch(r"\d{4}-\d{2}-15", old)):
+                updated.pop("old_value")
+            if "new_value" in updated:
+                updated["new_value"] = public_date(updated["new_value"], precision)
+            if "evidence" in updated:
+                updated["evidence"] = public_date_evidence(proof)
+            if isinstance(updated.get("source_effective"), dict):
+                updated["source_effective"] = public_article_dates(updated["source_effective"])
+            projected[field] = updated
+        result["manual_date_overrides"] = projected
+    bundle = result.get("content_update")
+    if isinstance(bundle, dict) and isinstance(bundle.get("date_evidence"), dict):
+        result["content_update"] = {**bundle, "date_evidence": {
+            field: public_date_evidence(proof) for field, proof in bundle["date_evidence"].items()}}
+    return result
+
+
+def public_http_article_dates(item: dict) -> dict:
+    """Project the supported article and PDF-observation containers only."""
+    result = public_article_dates(item)
+    for key in ("occurrences", "pdf_occurrences", "appearances"):
+        if isinstance(result.get(key), list):
+            result[key] = [public_http_article_dates(row) if isinstance(row, dict) else row for row in result[key]]
+    if isinstance(result.get("latest_occurrence"), dict):
+        result["latest_occurrence"] = public_http_article_dates(result["latest_occurrence"])
+    reviewed = result.get("reviewed_pdf_source_dates")
+    if isinstance(reviewed, dict) and isinstance(reviewed.get("occurrences"), dict):
+        result["reviewed_pdf_source_dates"] = {**reviewed, "occurrences": {
+            key: public_http_article_dates(row) if isinstance(row, dict) else row
+            for key, row in reviewed["occurrences"].items()}}
+    return result
+
+
+def public_article_markdown(markdown: str) -> str:
+    """Remove generated month sort metadata without changing other date facts."""
+    sections = markdown.split("\n\n---\n\n## Activated intake projection\n\n")
+    output = []
+    for section in sections:
+        metadata = re.search(r"(?m)^Content date metadata: (\{[^\n]+\})$", section)
+        try:
+            data = json.loads(metadata.group(1)) if metadata else {}
+        except (ValueError, TypeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        month_value = data.get("content_date") if data.get("content_date_precision") == "month" else None
+        lines = []
+        for line in section.split("\n"):
+            if line.startswith("Content date metadata: "):
+                continue
+            if month_value and line == "Content sort date: " + str(month_value):
+                continue
+            line = re.sub(r" \(normalized to \d{4}-\d{2}-15 for sorting\)", "", line)
+            if month_value and line.startswith("Current content date:"):
+                line = line.replace(str(month_value), str(month_value)[:7])
+            evidence = data.get("content_date_evidence") or {}
+            if (month_value and data.get("content_date_basis") == "publication_date"
+                    and isinstance(evidence, dict) and evidence.get("source_date_precision") == "month"
+                    and line == "Publication date: " + str(month_value)):
+                line = "Publication date: " + (evidence.get("text") or str(month_value)[:7])
+            lines.append(line)
+        output.append("\n".join(lines))
+    return "\n\n---\n\n## Activated intake projection\n\n".join(output)
+
+
 def _article_date_text(value, evidence: dict | None = None) -> str:
     evidence = evidence or {}
     if (evidence.get("date_normalization") == "month_midpoint"
             and evidence.get("source_date_precision") == "month"):
         source_text = evidence.get("text") or evidence.get("date_text")
-        if source_text:
-            return f"{source_text} (normalized to {value} for sorting)" + (" (human override)" if evidence.get("authority") == "human_override" else "")
+        if source_text or value:
+            return str(source_text or value[:7]) + (" (human override)" if evidence.get("authority") == "human_override" else "")
     return str(value) + (" (human override)" if evidence.get("authority") == "human_override" else "")
 
 
@@ -128,9 +238,13 @@ def _reviewed_date_text(record: dict, field: str) -> str | None:
 def _content_date_blocks(article: dict) -> list[str]:
     blocks = []
     if article.get("content_date"):
-        blocks.append(f"Content sort date: {article['content_date']}")
+        if article.get("content_date_precision") != "month":
+            blocks.append(f"Content sort date: {article['content_date']}")
+        evidence = article.get("content_date_evidence") or {}
+        if article.get("content_date_precision") == "month" and not evidence:
+            evidence = {"source_date_precision": "month", "date_normalization": "month_midpoint"}
         blocks.append(f"Current content date: {article['content_date_label']}: " + _article_date_text(
-            article["content_date"], article.get("content_date_evidence")))
+            article["content_date"], evidence))
         blocks.append(f"Content date basis: {article['content_date_basis']}; authority: {article['content_date_authority']}")
     if "content_date_basis" in article:
         blocks.append("Content date metadata: " + json.dumps({key: article.get(key) for key in

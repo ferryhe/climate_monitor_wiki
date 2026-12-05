@@ -329,7 +329,14 @@ class WikiStaticFiles(StaticFiles):
             if path == "public-registry.json" and await anyio.to_thread.run_sync(_uses_approved_registry):
                 raise HTTPException(status_code=404, detail="Registry snapshot is not available through this endpoint.")
             merged = await anyio.to_thread.run_sync(self._merged_markdown, path)
+            if merged is None and re.fullmatch(r"pdf-article-[A-Za-z0-9_-]+\.md", path):
+                file_path, stat_result = await anyio.to_thread.run_sync(self.lookup_path, path)
+                if stat_result is not None and Path(file_path).is_file():
+                    merged = await anyio.to_thread.run_sync(lambda: Path(file_path).read_text(encoding="utf-8"))
             if merged is not None:
+                if Path(path).name.startswith(("article-", "pdf-article-", "registry-source-observation-")):
+                    from climate_registry.wiki import public_article_markdown
+                    merged = public_article_markdown(merged)
                 body = merged.encode("utf-8")
                 return Response(
                     content=body if scope["method"] == "GET" else b"",
@@ -1022,7 +1029,7 @@ def registry_pdf_report(document_sha256: str, page: str | None = None, page_size
             calendars = [{key: value for key, value in item.items() if key in PDF_REPORT_CALENDAR_FIELDS}
                 for item in calendars]
         return {**report, **({"email_sent_date": email_date} if email_date else {}),
-            "articles": [_pdf_dto(item) for item in report["articles"]],
+            "articles": [_http_article_dates(_pdf_dto(item)) for item in report["articles"]],
             "calendar_items": calendars}
     return _registry_query(read_report)
 
@@ -1070,7 +1077,8 @@ def registry_report(report_date: str) -> dict:
         )
         return {**report, "articles": [_public_dto(item) for item in report["articles"]]}
 
-    return _registry_query(read_report)
+    payload = _registry_query(read_report)
+    return {**payload, "articles": [_http_article_dates(item) for item in payload["articles"]]}
 
 
 @app.get("/api/registry/reports/{report_date}/pdf", response_class=Response)
@@ -1131,7 +1139,7 @@ def _registry_article_page(parsed_page, parsed_size, *, query="", source="", pil
                 and (not pillar or any(o.get("pillar") == pillar for a in item.get("acquisition_observations", []) for o in a.get("origins", [])))]
         by_identity.update({"article:" + item["article_id"]: dict(item, source_kind="registry") for item in matches
             if allowed_ids is None or item["article_id"] in allowed_ids})
-    pdf_method = lambda page, page_size, **filters: registry_pdf_articles(
+    pdf_method = lambda page, page_size, **filters: _registry_pdf_articles(
         page=str(page), page_size=str(page_size), include_linked=True, **filters)
     pdf_items = _all_registry_pages(pdf_method)
     for item in pdf_items:
@@ -1178,6 +1186,11 @@ def registry_publishers(include_pdf: bool = False) -> dict:
     return _registry_query(query_publishers)
 
 
+def _http_article_dates(item):
+    from climate_registry.wiki import public_http_article_dates
+    return public_http_article_dates(item)
+
+
 @app.get("/api/registry/articles")
 def registry_articles(
     page: str = "1",
@@ -1196,7 +1209,8 @@ def registry_articles(
                 return {**projection.articles(page=parsed_page, page_size=parsed_size, query=query, source=source,
                     pillar=pillar, report_date=report_date, include_pdf=include_pdf), "cache_version": projection.version}
         return _registry_article_page(parsed_page, parsed_size, query=query, source=source, pillar=pillar, report_date=report_date, include_pdf=include_pdf)
-    return _registry_query(query_snapshot)
+    payload = _registry_query(query_snapshot)
+    return {**payload, "items": [_http_article_dates(item) for item in payload["items"]]}
 
 
 @app.get("/api/registry/article-categories", response_model=None)
@@ -1212,8 +1226,7 @@ def registry_article_categories() -> Response:
     return _registry_query(query_categories)
 
 
-@app.get("/api/registry/pdf-intake/articles")
-def registry_pdf_articles(
+def _registry_pdf_articles(
     page: str = "1", page_size: str = "20", query: str = "",
     source: str = "", report_date: str = "",
     include_linked: bool = False,
@@ -1243,6 +1256,13 @@ def registry_pdf_articles(
         payload = query_pdf()
         return {**payload, "items": [_pdf_dto(item) for item in payload["items"]]}
     return _registry_query(public_payload)
+
+
+@app.get("/api/registry/pdf-intake/articles")
+def registry_pdf_articles(page: str = "1", page_size: str = "20", query: str = "",
+                          source: str = "", report_date: str = "", include_linked: bool = False) -> dict:
+    payload = _registry_pdf_articles(page, page_size, query, source, report_date, include_linked)
+    return {**payload, "items": [_http_article_dates(item) for item in payload["items"]]}
 
 
 @app.get("/api/registry/pdf-intake/articles/{article_id}")
@@ -1287,7 +1307,7 @@ def registry_pdf_article(article_id: str, occurrence_id: str = "") -> dict:
             if not occurrences:
                 raise RegistryNotFoundError("PDF observation not found")
             payload = source_reader.scope_pdf_article(payload, occurrences)
-        return _pdf_dto(payload)
+        return _http_article_dates(_pdf_dto(payload))
 
     return _registry_query(public_payload)
 
@@ -1371,7 +1391,7 @@ def registry_article(article_id: str) -> dict:
         if "pdf_occurrences" in payload:
             payload["pdf_occurrences"] = deduplicate_pdf_occurrences(payload["pdf_occurrences"])
         return payload
-    return _registry_query(lambda: _public_dto(query_article()))
+    return _registry_query(lambda: _http_article_dates(_public_dto(query_article())))
 
 
 @app.post("/api/reload")

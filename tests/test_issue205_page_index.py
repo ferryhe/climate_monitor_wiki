@@ -59,7 +59,7 @@ def test_registry_catalog_respects_authoritative_unknown_and_current_date_bases(
         assert rows[basis]["display_date"] == "2026-10-16" and rows[basis]["display_date_basis"] == basis
     assert rows["collection"]["display_date"] == "2026-10-02" and rows["collection"]["display_date_basis"] == "collection_time"
     for name in ("month-source", "month-human"):
-        assert rows[name]["display_date"] == "2026-10-15" and rows[name]["content_date_precision"] == "month"
+        assert rows[name]["display_date"] == "2026-10" and rows[name]["content_date_precision"] == "month"
         assert rows[name]["content_date_normalization"] == "month_midpoint"
     assert rows["month-human"]["content_date_authority"] == "human_override"
 
@@ -84,7 +84,8 @@ def test_generated_registry_article_dates_reach_generic_chat_sources(current_art
         "content_date_authority", "content_date_evidence", "content_date_label", "published_candidate_sha256", "content_version_id")
     query = "Explain loss report findings"
     hits = responder.kb.search(query)
-    assert hits and all(hit.chunk.date == (expected["display_date"] or "") for hit in hits)
+    internal_date = "2026-10-15" if expected.get("content_date_precision") == "month" else (expected["display_date"] or "")
+    assert hits and all(hit.chunk.date == internal_date for hit in hits)
     turn = EvidenceTurn(responder.chat_evidence, query, None, [])
     found = turn.search_knowledge(query)  # The ordinary auto route, not recent_articles.
     assert found and turn.sources
@@ -103,6 +104,8 @@ def test_generated_registry_article_dates_reach_generic_chat_sources(current_art
             assert source["date"] == date
             assert source["date_kind"] == expected["display_date_basis"]
             assert {key: source[key] for key in metadata_keys} == {key: expected[key] for key in metadata_keys}
+    if name.startswith("month-"):
+        assert "2026-10-15" not in json.dumps([direct, chat, response.json()])
     if name == "unknown":
         assert "evidence imported at: 2026-10-24" in pages[name]
         assert date == "-" and expected["content_date_basis"] == "unknown"

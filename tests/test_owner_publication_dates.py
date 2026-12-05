@@ -326,11 +326,11 @@ def test_selected_month_update_evidence_survives_materialized_lists_and_static_e
     with reader.public_snapshot():
         check(reader)
     page = public_wiki_pages(database, reader=reader, page="article-good.md")["article-good.md"]
-    assert "Updated: November 2025 (normalized to 2025-11-15 for sorting)" in page
+    assert "Updated: November 2025" in page
     root = tmp_path/"static"; (root/"wiki").mkdir(parents=True)
     export_public_snapshot(database, root/"wiki/public-registry.json")
     static_pages = json.loads((root/"wiki/public-registry.json").read_text(encoding="utf-8"))["wiki_pages"]
-    assert "Updated: November 2025 (normalized to 2025-11-15 for sorting)" in static_pages["article-good.md"]
+    assert "Updated: November 2025" in static_pages["article-good.md"]
     check(RegistryReader.from_public_export(root))
 
 
@@ -552,12 +552,13 @@ def test_date_only_month_midpoint_provenance_is_visible_in_api_and_article_list(
     api_server._clear_registry_list_cache()
     client = TestClient(api_server.app)
     detail = client.get("/api/registry/pdf-intake/articles/pdf-good").json()
-    assert detail["publication_date"] == "2026-09-15"
+    assert detail["publication_date"] == "2026-09"
+    assert _reader(database, tmp_path).pdf_article("pdf-good")["publication_date"] == "2026-09-15"
     assert detail["publication_date_evidence"]["text"] == literal
     assert detail["publication_date_evidence"]["date_normalization"] == "month_midpoint"
     listed = client.get("/api/registry/articles?include_pdf=true&page_size=100").json()["items"]
     card = next(item for item in listed if item["article_id"] == "pdf-good")
-    assert card["publication_date"] == "2026-09-15"
+    assert card["publication_date"] == "2026-09"
     assert card["publication_date_evidence"]["source_date_precision"] == "month"
 
 

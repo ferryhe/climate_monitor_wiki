@@ -3970,3 +3970,37 @@ def test_explicit_meeting_ordinals_keep_prior_identity_and_source_only_boundary(
     chat.responder.client = None
     fallback = chat.answer(question, context=previous["context"], history=[{"role": "assistant", "content": previous["text"]}])
     assert fallback["needs_clarification"] and not fallback["sources"]
+
+@pytest.mark.parametrize("month,start,end,confirmed,possible", [
+    ("2026-07", "2026-07-01", "2026-07-31", True, False),
+    ("2026-07", "2026-07-01", "2026-07-14", False, True),
+    ("2026-07", "2026-07-15", "2026-07-15", False, True),
+    ("2026-07", "2026-06-01", "2026-06-30", False, False),
+    ("2026-07", "2026-06-15", "2026-08-01", True, False),
+    ("2024-02", "2024-02-01", "2024-02-29", True, False),
+    ("2024-02", "2024-02-01", "2024-02-28", False, True),
+])
+def test_month_publication_window_never_confirms_a_partial_month(tmp_path, month, start, end, confirmed, possible):
+    from contextlib import nullcontext
+    chat = owner(tmp_path)
+    item = {"article_id": "month", "title": "Climate risk report", "summary": "Climate risks.",
+        "publication_date": month + "-15", "publication_date_evidence": {
+            "text": month, "source_date_precision": "month", "date_normalization": "month_midpoint"},
+        "content_date": month + "-15", "content_date_precision": "month",
+        "content_date_basis": "publication_date", "content_date_evidence": {
+            "text": month, "source_date_precision": "month", "date_normalization": "month_midpoint"}}
+    class Reader:
+        def public_snapshot(self, *, direct=False): return nullcontext()
+        def knowledge_chronology(self): return {}
+        def articles(self, **kwargs): return {"items": [item], "pagination": {"pages": 1}}
+        def pdf_articles_all(self): return []
+        def article(self, key): return item
+    chat.reader_factory = Reader
+    chat.responder.client = object()
+    turn = EvidenceTurn(chat, f"List climate reports published from {start} to {end}", None, [])
+    turn.now = datetime(2026, 8, 5, 16, tzinfo=timezone.utc)
+    result = turn.search_knowledge("climate report", target="recent_articles")
+    assert bool(result) is confirmed
+    assert any("overlapping part of this window" in note for note in turn.notes) is possible
+    if result:
+        assert month + "-15" not in json.dumps(result)

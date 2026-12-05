@@ -455,14 +455,14 @@ function openHistoricalReport(reportDate, { updateHash = true, fallbackSourceUrl
   void loadRegistryReport(reportDate, sourceUrl, Boolean(checkedRole), originalUrl);
 }
 
-function displayDateSortKey(value) {
+function displayDateSortKey(value, precision) {
   const quarter = /^(\d{4})-Q([1-4])$/.exec(value);
   if (quarter) {
     const month = String((Number(quarter[2]) - 1) * 3 + 1).padStart(2, "0");
     return `${quarter[1]}-${month}-01`;
   }
   if (/^\d{4}$/.test(value)) return `${value}-01-01`;
-  if (/^\d{4}-\d{2}$/.test(value)) return `${value}-01`;
+  if (/^\d{4}-\d{2}$/.test(value)) return `${value}-${precision === "month" ? "15" : "01"}`;
   return value;
 }
 
@@ -499,7 +499,7 @@ function buildWorkspaceData(documents) {
     .sort((left, right) => {
       if (!left.displayDate) return right.displayDate ? 1 : 0;
       if (!right.displayDate) return -1;
-      return displayDateSortKey(right.displayDate).localeCompare(displayDateSortKey(left.displayDate));
+      return displayDateSortKey(right.displayDate, right.content_date_precision).localeCompare(displayDateSortKey(left.displayDate, left.content_date_precision));
     });
 
   return { rows, edges };
@@ -2058,7 +2058,7 @@ function registryArticleDateLabel(article, field) {
   const evidence = article?.[`${field}_evidence`];
   if ((evidence?.date_normalization === "month_midpoint" && evidence.source_date_precision === "month")
       || (field === "content_date" && article.content_date_precision === "month")) {
-    return `${evidence?.text || (field === "content_date" ? date.slice(0, 7) : date)} (normalized to ${date} for sorting)${field !== "content_date" && evidence?.authority === "human_override" ? " · human override" : ""}`;
+    return `${evidence?.text || date.slice(0, 7)}${field !== "content_date" && evidence?.authority === "human_override" ? " · human override" : ""}`;
   }
   return `${date}${evidence?.authority === "human_override" ? " · human override" : ""}`;
 }

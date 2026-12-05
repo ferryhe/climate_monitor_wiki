@@ -83,11 +83,11 @@ const monthArticle = { publication_date: "2025-11-15", publication_date_evidence
   updated_date: "2025-11-15", updated_date_evidence: monthEvidence,
   revision_date: "2025-11-15", revision_date_evidence: monthEvidence };
 assert.equal(checked.context.registryArticleDateLabel(monthArticle, "updated_date"),
-  "November 2025 (normalized to 2025-11-15 for sorting)");
+  "November 2025");
 assert.equal(checked.context.registryArticleDateSummary(monthArticle),
-  "Published November 2025 (normalized to 2025-11-15 for sorting) · " +
-  "Source Updated date November 2025 (normalized to 2025-11-15 for sorting) · " +
-  "Source Revision date November 2025 (normalized to 2025-11-15 for sorting)");
+  "Published November 2025 · " +
+  "Source Updated date November 2025 · " +
+  "Source Revision date November 2025");
 const metricsStart = source.indexOf('    const metrics = [\n      registryMetric("Publisher", article.publisher)');
 const metricsEnd = source.indexOf("\n    const summaryPresentation =", metricsStart);
 assert.ok(metricsStart >= 0 && metricsEnd > metricsStart);
@@ -98,9 +98,9 @@ const metricsContext = vm.createContext({ article: monthArticle, pdfSource: fals
   registryArticleDateLabel: checked.context.registryArticleDateLabel });
 vm.runInContext(source.slice(metricsStart, metricsEnd), metricsContext);
 assert.deepEqual(metricsSeen.filter(item => ["Publication date", "Source Updated date", "Source Revision date"].includes(item.label)), [
-  { label: "Publication date", value: "November 2025 (normalized to 2025-11-15 for sorting)" },
-  { label: "Source Updated date", value: "November 2025 (normalized to 2025-11-15 for sorting)" },
-  { label: "Source Revision date", value: "November 2025 (normalized to 2025-11-15 for sorting)" },
+  { label: "Publication date", value: "November 2025" },
+  { label: "Source Updated date", value: "November 2025" },
+  { label: "Source Revision date", value: "November 2025" },
 ]);
 const pdfOccurrence = { publication_date: "2025-11-15", publication_date_evidence: monthEvidence,
   source_document: "climate-report.pdf", page: 4 };
@@ -112,7 +112,7 @@ checked.context.appendPdfAppearances(pdfAppearances, [pdfOccurrence]);
 const pdfAppearanceText = [];
 const collectAppearanceText = node => { if (node.textContent) pdfAppearanceText.push(node.textContent); (node.children || []).forEach(collectAppearanceText); };
 collectAppearanceText(pdfAppearances);
-assert.ok(pdfAppearanceText.includes("Publication date November 2025 (normalized to 2025-11-15 for sorting)"),
+assert.ok(pdfAppearanceText.includes("Publication date November 2025"),
 "PDF article cards preserve month-only publication precision");
 checked.context.appendInformationCheck = () => {};
 const pdfHistory = new Element();
@@ -120,7 +120,7 @@ checked.context.appendRegistryPdfOccurrences(pdfHistory, { occurrences: [pdfOccu
 const pdfHistoryText = [];
 const collectText = node => { if (node.textContent) pdfHistoryText.push(node.textContent); (node.children || []).forEach(collectText); };
 collectText(pdfHistory);
-assert.ok(pdfHistoryText.includes("climate-report.pdf · Publication date November 2025 (normalized to 2025-11-15 for sorting) · page 4"),
+assert.ok(pdfHistoryText.includes("climate-report.pdf · Publication date November 2025 · page 4"),
 "PDF occurrence detail preserves month-only publication precision");
   const checkedTarget = checked.context.sourceNavigationTarget(approved);
   assert.equal(checkedTarget.kind, "article");

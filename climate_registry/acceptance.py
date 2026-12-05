@@ -28,7 +28,7 @@ FACT_FIELDS = (
     "publication_date", "updated_date", "revision_date", "first_collected_at", "collected_at",
     "content_date", "content_date_basis", "content_date_label", "content_date_authority",
     "content_date_precision", "content_date_normalization", "content_date_evidence",
-    "publication_date_evidence", "updated_date_evidence", "revision_date_evidence",
+    "publication_date_evidence", "updated_date_evidence", "revision_date_evidence", "reviewed_pdf_source_dates",
     "publication_date_verification", "updated_date_verification", "revision_date_verification",
     "manual_date_overrides", "content_update", "summary_label", "source", "kind", "event_type",
     "date_precision", "raw_date", "start_date", "end_date", "deadline_date", "timezone", "status",
@@ -44,7 +44,8 @@ PROVENANCE_FIELDS = (
     "core_article_id", "canonical_event_id", "canonical_pdf_event_id", "content_version_id",
     "source_url", "source_id", "source_kind", "source_revision_sha256", "published_candidate_sha256",
     "summary", "display_summary", "summary_label", "summary_basis", "verification_status",
-    "metadata_only", "publication_date", "publication_date_evidence", "updated_date", "revision_date",
+    "metadata_only", "publication_date", "publication_date_evidence", "updated_date", "updated_date_evidence",
+    "revision_date", "revision_date_evidence",
     "start_date", "end_date", "deadline_date", "date_precision", "source_provenance",
     "canonical_occurrence_mappings", "owner_agent_verification", "manual_verification",
 )
@@ -418,7 +419,7 @@ def _event_date_evidence(facts, evidence):
     return sorted(missing), sorted(mismatched)
 
 
-def _retrieval_dates(facts, hit):
+def _retrieval_dates(facts, hit, *, public=False):
     if facts.get("event_id"):
         return _event_date_evidence(facts, hit)
     if facts.get("content_date_basis") is None:
@@ -428,7 +429,25 @@ def _retrieval_dates(facts, hit):
         metadata = {field: hit[field] for field in RETRIEVAL_DATE_FIELDS if field in hit}
     expected = {field: facts.get(field) for field in RETRIEVAL_DATE_FIELDS if facts.get(field) is not None}
     expected.update(date=facts.get("content_date") or "", date_kind=facts["content_date_basis"])
+    if public:
+        from climate_registry.wiki import public_article_dates
+        expected = public_article_dates(expected)
     actual = {**metadata, **{field: hit[field] for field in ("date", "date_kind") if field in hit}}
+    if public:
+        from .wiki import public_article_dates
+        projected_facts = public_article_dates(facts)
+        for field in ("updated_date_evidence", "revision_date_evidence", "content_update", "manual_date_overrides"):
+            if field in hit:
+                actual[field] = hit[field]
+            if field in actual:
+                expected[field] = projected_facts.get(field)
+        publication_fields = ("publication_date", "publication_date_evidence")
+        if any(field in hit or field in actual for field in publication_fields):
+            for field in publication_fields:
+                if field in hit:
+                    actual[field] = hit[field]
+                if projected_facts.get(field) is not None:
+                    expected[field] = projected_facts[field]
     if facts.get("content_date") is None and actual.get("date") == "-":
         actual["date"] = ""  # SearchHit.to_source's explicit unknown-date display sentinel.
     missing = sorted(field for field in expected if field not in actual or actual[field] is None)
@@ -436,6 +455,17 @@ def _retrieval_dates(facts, hit):
     if metadata.get("content_date_normalization") != facts.get("content_date_normalization"):
         mismatched.append("content_date_normalization")
     return missing, mismatched
+
+
+def _retrieval_page_facts(facts, page, frozen_markdown):
+    if not re.fullmatch(r"registry-source-observation-[A-Za-z0-9_-]+\.md", page or ""):
+        return facts
+    metadata = re.findall(r"(?m)^Content date metadata: (\{[^\n]+\})$", frozen_markdown or "")
+    if len(metadata) != 1:
+        return facts
+    scoped = json.loads(metadata[0])
+    return {**facts, **{field: scoped[field] for field in RETRIEVAL_DATE_FIELDS
+        if field.startswith("content_date") and field in scoped}}
 
 
 def _hit_target(entities, identity, requested):
@@ -793,7 +823,7 @@ def observe_local_display(connection):
         return {"status": "unverified", "reason": "stored_display_unavailable"}
 
 
-def _compare_records(target, records):
+def _compare_records(target, records, *, public=False):
     gaps, actual, bodies = [], {}, {}
     for item in records:
         if item.get("role", "current") != "current":
@@ -815,6 +845,9 @@ def _compare_records(target, records):
     for entity in target["entities"]:
         key = (entity["entity_kind"], entity["entity_id"])
         expected, observed = entity["facts"], actual.get(tuple(entity["public_entity"]))
+        if public and expected is not None and entity["public_entity"][0] in {"article", "pdf_article"}:
+            from .wiki import public_http_article_dates
+            expected = content_facts(public_http_article_dates(expected))
         fields = sorted(field for field in set(expected or {}) | set(observed or {})
             if (expected or {}).get(field) != (observed or {}).get(field))
         if (expected is None) != (observed is None):
@@ -880,6 +913,13 @@ def _article_sort_gaps(target, observed):
     return []
 
 
+def _retrieval_page(page, content):
+    if content is not None and Path(page).name.startswith(("article-", "pdf-article-", "registry-source-observation-")):
+        from .wiki import public_article_markdown
+        return public_article_markdown(content)
+    return content
+
+
 def check_surface(target, surface, capture=None):
     """Check an externally captured surface, including actual query/citation content.
 
@@ -891,7 +931,7 @@ def check_surface(target, surface, capture=None):
     try:
         observed, reference = _validate_capture(capture)
         retrieval = surface in {"rag", "chat"}
-        gaps, comparisons = ([], []) if retrieval else _compare_records(target, observed.get("records", []))
+        gaps, comparisons = ([], []) if retrieval else _compare_records(target, observed.get("records", []), public=surface == "display_api")
         activation = observed.get("activation") or {}
         missing = []
         if not any(entity["present"] for entity in target["entities"]):
@@ -958,6 +998,7 @@ def check_surface(target, surface, capture=None):
                     gaps.append({"code": "held_current_page_present", "page": document["page"]})
             # Shared pages can expose held facts even when every query hits another page.
             for page, content in target["pages"].items():
+                content = _retrieval_page(page, content)
                 current = [row for row in documents.values() if row.get("page") == page and row.get("role", "current") == "current"]
                 if not current or any(not isinstance(row.get("markdown"), str) or row.get("complete") is False for row in current):
                     gaps.append({"code": "corpus_current_page_not_fully_observed", "page": page})
@@ -1015,6 +1056,7 @@ def check_surface(target, surface, capture=None):
                     document = documents.get(hit.get("document_id"), {})
                     page = document.get("page")
                     expected_markdown = target["pages"].get(page)
+                    expected_markdown = _retrieval_page(page, expected_markdown)
                     if document.get("role", "current") != "current" or document.get("complete") is False:
                         missing.append("retrieved_current_document_missing")
                         unknown_targets.update({requested_key} if requested_key in expected_targets else expected_targets)
@@ -1101,7 +1143,9 @@ def check_surface(target, surface, capture=None):
                         answer_date_missing, answer_date_mismatched = _event_date_evidence(entity["retrieval_facts"], {"excerpt": answer})
                         if answer_date_mismatched:
                             gaps.append({"code": "chat_event_date_facts_differs", "entity": list(key), "fields": answer_date_mismatched})
-                    date_missing, date_mismatched = _retrieval_dates(entity["retrieval_facts"], hit)
+                    date_facts = _retrieval_page_facts(entity["retrieval_facts"], page, target["pages"].get(page))
+                    date_missing, date_mismatched = _retrieval_dates(date_facts, hit,
+                        public=not isinstance(hit.get("date_metadata"), dict))
                     if date_mismatched:
                         gaps.append({"code": "retrieval_date_metadata_differs", "entity": list(key), "fields": date_mismatched})
                         continue
@@ -1113,7 +1157,7 @@ def check_surface(target, surface, capture=None):
                         if not cited:
                             missing.append("chat_current_content_citation_missing")
                             continue
-                        citation_dates = [_retrieval_dates(entity["retrieval_facts"], citation) for citation in cited]
+                        citation_dates = [_retrieval_dates(date_facts, citation, public=True) for citation in cited]
                         mismatched = sorted({field for _, fields in citation_dates for field in fields})
                         if mismatched:
                             gaps.append({"code": "citation_date_metadata_differs", "entity": list(key), "fields": mismatched})

@@ -47,10 +47,10 @@ const anchors = (node) => [...(node.tag === 'a' ? [{ label: node.textContent, hr
 const proof = { text: 'Jul 2026', source_date_precision: 'month', date_normalization: 'month_midpoint' };
 for (const articleSource of ['pdf', 'registry']) {
   for (const [overrides, expected] of [
-    [{}, 'Jul 2026 (normalized to 2026-07-15 for sorting) · source'],
-    [{content_date_evidence: {}}, '2026-07 (normalized to 2026-07-15 for sorting) · source'],
-    [{content_date_evidence: undefined}, '2026-07 (normalized to 2026-07-15 for sorting) · source'],
-    [{content_date_evidence: {...proof, authority: 'human_override'}, content_date_authority: 'human_override'}, 'Jul 2026 (normalized to 2026-07-15 for sorting) · human_override'],
+    [{}, 'Jul 2026 · source'],
+    [{content_date_evidence: {}}, '2026-07 · source'],
+    [{content_date_evidence: undefined}, '2026-07 · source'],
+    [{content_date_evidence: {...proof, authority: 'human_override'}, content_date_authority: 'human_override'}, 'Jul 2026 · human_override'],
     [{content_date_precision: 'day', content_date_evidence: {authority: 'human_override'}, content_date_authority: 'human_override'}, '2026-07-15 · human_override'],
     [{content_date_precision: undefined, content_date_evidence: undefined}, '2026-07-15 · source'],
   ]) {
@@ -61,7 +61,7 @@ for (const articleSource of ['pdf', 'registry']) {
     context.registryFetch = async () => article;
     await context.loadRegistryArticle('article', articleSource);
     assert.equal(text(rootTags(articleMeta, 'Published')[0]), 'Published ' + expected);
-    assert.match(context.registryArticleDateSummary(article), /Jul 2026 \(normalized to 2026-07-15 for sorting\)/);
+    assert.match(context.registryArticleDateSummary(article), /Jul 2026/);
   }
 }
 console.log('PASS month precision and legacy day dates in PDF and Registry details');

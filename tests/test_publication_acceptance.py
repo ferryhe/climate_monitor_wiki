@@ -49,7 +49,7 @@ def _observation(target):
         if not pages:
             continue
         page = pages[0]
-        content = target["pages"][page]
+        content = acceptance._retrieval_page(page, target["pages"][page])
         docid = "corpus/" + page
         documents[docid] = {"page": page, "markdown": content}
         retrieval = row["retrieval_facts"]
@@ -547,6 +547,9 @@ def test_month_literal_precision_and_midpoint_are_part_of_acceptance(tmp_path):
     assert facts["publication_date"] == "2026-09-15" and facts["content_date_precision"] == "month"
     assert facts["publication_date_evidence"]["text"] == "Sep 2026"
     observed = _observation(target)
+    assert acceptance.check_surface(target, "display_api", _capture(tmp_path, observed))["status"] == "fail"
+    from climate_registry.wiki import public_http_article_dates
+    observed["records"][0]["payload"] = public_http_article_dates(observed["records"][0]["payload"])
     assert acceptance.check_surface(target, "display_api", _capture(tmp_path, observed))["status"] == "fixture_match"
     observed["records"][0]["payload"]["content_date_precision"] = "day"
     assert acceptance.check_surface(target, "display_api", _capture(tmp_path, observed))["status"] == "fail"

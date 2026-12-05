@@ -769,6 +769,7 @@ class WikiDocument:
     words: int
     corpus: CorpusType
     date_metadata: dict[str, Any] = field(default_factory=dict)
+    layers: list[WikiDocument] = field(default_factory=list)
 
 
 def _catalog_date(value: str) -> date | None:
@@ -852,6 +853,8 @@ def _local_wiki_markdown_links(markdown: str) -> list[str]:
 
 
 def _document_catalog_presentation(doc: WikiDocument) -> dict[str, str | None]:
+    if doc.layers:
+        return _document_catalog_presentation(doc.layers[-1])
     display_title = _document_display_title(doc)
     candidates: list[tuple[date, int, str, str]] = []
     # shortcut: accept explicit year/month/day and ISO quarter precision only.
@@ -908,9 +911,9 @@ def _document_catalog_presentation(doc: WikiDocument) -> dict[str, str | None]:
     content_metadata = {}
     authoritative_unknown = False
     explicit = re.search(r"(?m)^Content date metadata: (\{[^\n]+\})$", doc.markdown)
-    if explicit and doc.type != "daily":
+    if (explicit or doc.date_metadata) and doc.type != "daily":
         try:
-            content_metadata = json.loads(explicit[1])
+            content_metadata = json.loads(explicit[1]) if explicit else dict(doc.date_metadata)
             parsed = _catalog_date(content_metadata.get("content_date") or "")
             is_registry_article = doc.type == "article" or (doc.corpus == "wiki"
                 and Path(doc.path).name.startswith(("article-", "pdf-article-", "registry-source-observation-")))
@@ -950,6 +953,7 @@ class WikiChunk:
     tokens: list[str] = field(default_factory=list)
     urls: list[str] = field(default_factory=list)
     date_metadata: dict[str, Any] = field(default_factory=dict)
+    layer_index: int | None = None
 
 
 @dataclass
@@ -970,7 +974,8 @@ class SearchHit:
         url = f"{base_url}/{self.chunk.path}" if base_url else self.chunk.path
         metadata = self.chunk.date_metadata
         event = metadata.get("entity_kind") in {"meeting", "pdf_meeting"}
-        return {
+        from climate_registry.wiki import public_article_dates
+        return public_article_dates({
             "index": index,
             "evidence_id": self.chunk.id,
             "title": self.chunk.title,
@@ -993,7 +998,7 @@ class SearchHit:
             **({"date_kind": "event_date", "document_id": self.chunk.path,
                 "excerpt": self.chunk.markdown} if event else {}),
             "corpus": self.chunk.corpus,
-        }
+        })
 
 
 @dataclass
@@ -1105,6 +1110,21 @@ class WikiKnowledgeBase:
             registry_markdown[doc.file], "wiki", path_root="wiki")
             if doc.file in registry_markdown and registry_markdown[doc.file] != doc.markdown else doc
             for doc in wiki_docs]
+        from climate_registry.wiki import public_article_markdown
+        for doc in wiki_docs:
+            if doc.file.startswith(("article-", "pdf-article-", "registry-source-observation-")):
+                parts = doc.markdown.split("\n\n---\n\n## Activated intake projection\n\n")
+                if len(parts) > 1:
+                    doc.layers = [self._document_from_markdown(self.wiki_dir / doc.file, part, "wiki", path_root="wiki") for part in parts]
+                    for layer in doc.layers:
+                        layer.markdown = public_article_markdown(layer.markdown)
+                        layer.text = _strip_markdown(layer.markdown)
+                        layer.words = len(_tokens(layer.text))
+                    doc.date = doc.layers[-1].date
+                    doc.date_metadata = doc.layers[-1].date_metadata
+                doc.markdown = public_article_markdown(doc.markdown)
+                doc.text = _strip_markdown(doc.markdown)
+                doc.words = len(_tokens(doc.text))
         self._approved_dates = pages is not None and self.public_registry_revision is not None
         wiki_chunks = [chunk for doc in wiki_docs for chunk in self._chunk_document(doc)]
         source_chunks = [chunk for doc in source_docs for chunk in self._chunk_document(doc)]
@@ -1326,6 +1346,21 @@ class WikiKnowledgeBase:
         )
 
     def _chunk_document(self, doc: WikiDocument) -> list[WikiChunk]:
+        if doc.layers:
+            chunks = []
+            index = 0
+            for position, layer in enumerate(doc.layers):
+                if position:
+                    index += 1  # Preserve the former activation-heading slot.
+                for chunk in self._chunk_single_document(layer):
+                    index += 1
+                    chunk.id = f"{doc.file}:{doc.corpus}:{index}"
+                    chunk.layer_index = position
+                    chunks.append(chunk)
+            return chunks
+        return self._chunk_single_document(doc)
+
+    def _chunk_single_document(self, doc: WikiDocument) -> list[WikiChunk]:
         from climate_registry.meeting_sections import DATES_WIKI_PAGE, meeting_wiki_sections, without_meeting_markers
         if doc.corpus == "wiki" and doc.file == DATES_WIKI_PAGE:
             chunks = []
@@ -1537,8 +1572,9 @@ class WikiKnowledgeBase:
         return [report_date for report_date in requested_dates if report_date in available]
 
     def document_catalog(self, github_blob_base_url: str = "") -> list[dict[str, Any]]:
+        from climate_registry.wiki import public_article_dates
         return [
-            {
+            public_article_dates({
                 "title": doc.title,
                 **_document_catalog_presentation(doc),
                 "path": doc.path,
@@ -1558,7 +1594,7 @@ class WikiKnowledgeBase:
                     if github_blob_base_url and doc.type == "daily" and doc.title in self.source_documents_by_title
                     else None
                 ),
-            }
+            })
             for doc in self.documents
         ]
 
@@ -1605,7 +1641,7 @@ class WikiKnowledgeBase:
             )
             date_match = bool(
                 requested_date_set
-                and (chunk.date in requested_date_set or any(day in chunk.title for day in requested_date_set))
+                and ((chunk.date_metadata.get("content_date_precision") != "month" and chunk.date in requested_date_set) or any(day in chunk.title for day in requested_date_set))
             )
             if (
                 not overlap
@@ -1651,7 +1687,7 @@ class WikiKnowledgeBase:
                 if requested_date in chunk.title:
                     score += 6.0
                     reason_parts.append("requested date in title")
-                elif requested_date == chunk.date:
+                elif requested_date == chunk.date and chunk.date_metadata.get("content_date_precision") != "month":
                     score += 3.0
                     reason_parts.append("requested date")
 
@@ -1965,7 +2001,7 @@ class AgenticWikiResponder:
             date_scoped_hits = [
                 hit
                 for hit in synthesis_hits
-                if hit.chunk.date in requested_date_set
+                if hit.chunk.date in requested_date_set and hit.chunk.date_metadata.get("content_date_precision") != "month"
                 and not _is_boilerplate_heading(hit.chunk.heading)
             ]
             if date_scoped_hits:
@@ -2183,7 +2219,7 @@ class AgenticWikiResponder:
             if context_title and hit.chunk.corpus == "source" and hit.chunk.title == context_title:
                 context_bonus += 4.5
             date_bonus = 0.0
-            if requested_dates and hit.chunk.date in set(requested_dates):
+            if requested_dates and hit.chunk.date in set(requested_dates) and hit.chunk.date_metadata.get("content_date_precision") != "month":
                 date_bonus += 3.0
             if asks_report_summary and hit.chunk.type == "daily":
                 date_bonus += 2.0
@@ -2202,7 +2238,7 @@ class AgenticWikiResponder:
                 candidates = [
                     hit
                     for hit in ranked
-                    if hit.chunk.date == requested_date and hit.chunk.id not in selected_ids
+                    if hit.chunk.date == requested_date and hit.chunk.date_metadata.get("content_date_precision") != "month" and hit.chunk.id not in selected_ids
                 ]
                 if not candidates:
                     continue
@@ -2263,6 +2299,7 @@ class AgenticWikiResponder:
             hit
             for hit in hits
             if hit.chunk.date == requested_date and hit.chunk.corpus == corpus
+            and hit.chunk.date_metadata.get("content_date_precision") != "month"
         ]
         if fallback_candidates:
             return fallback_candidates
@@ -2621,8 +2658,10 @@ class AgenticWikiResponder:
         )
         for index, hit in enumerate(hits, start=1):
             source_urls = "\n".join(f"URL: {url}" for url in hit.chunk.urls[:4])
+            from climate_registry.wiki import public_date
+            display_date = public_date(hit.chunk.date, hit.chunk.date_metadata.get("content_date_precision"))
             block = (
-                f"[{index}] {hit.chunk.corpus.upper()} | {hit.chunk.path} | {hit.chunk.heading} | {hit.chunk.date}\n"
+                f"[{index}] {hit.chunk.corpus.upper()} | {hit.chunk.path} | {hit.chunk.heading} | {display_date}\n"
                 f"{_evidence_excerpt(hit.chunk.text, block_limit, citation_text=hit.chunk.markdown)}\n"
                 f"{source_urls}".strip()
             )
@@ -2754,7 +2793,7 @@ class AgenticWikiResponder:
             ]
             used_dates: set[str] = set()
             for hit in hits:
-                if hit.chunk.date not in report_dates or hit.chunk.date in used_dates:
+                if hit.chunk.date not in report_dates or hit.chunk.date in used_dates or hit.chunk.date_metadata.get("content_date_precision") == "month":
                     continue
                 if _is_boilerplate_heading(hit.chunk.heading):
                     continue
