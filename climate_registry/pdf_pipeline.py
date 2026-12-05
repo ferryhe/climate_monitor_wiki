@@ -10,13 +10,16 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from climate_delivery.io import atomic_write_json, transaction_lock
+from .acquisition import _exact_date
 from .pdf_intake import _existing_occurrence_ids, persist_pdf_intake
 from .persistent import _file_sha256, _read_only_connection, _validate_database
+from .prepared_publication import check_offline_active_binding, has_offline_publication, read_publication_receipt
 from .wiki import render_runtime_registry, snapshot_registry
 from .publication import public_revision, canonical_entity
 
@@ -275,6 +278,7 @@ def load_projection_manifest(
         raise RuntimeError("active intake projection manifest is invalid") from exc
     if (
         hashlib.sha256(payload).hexdigest() != metadata["manifest_sha256"]
+        or not isinstance(value, dict)
         or value.get("schema_version") != PROJECTION_MANIFEST_SCHEMA
         or value.get("generation_id") != metadata.get("generation_id")
         or not isinstance(value.get("web_items"), list)
@@ -290,11 +294,10 @@ def load_projection_manifest(
             })
             or any(not isinstance(item.get(key), str) or not item[key] for key in (
                 "acquisition_item_id", "batch_id", "article_id", "content_version_id",
-                "publication_date",
             ))
             or "collected_at" in item and not _valid_collected_at(item["collected_at"])
             or not isinstance(item.get("publication_date_evidence"), dict)
-            or not item["publication_date_evidence"]
+            or (item["publication_date"] is None) != (not item["publication_date_evidence"])
             for item in value.get("web_items", [])
         )
         or any(not isinstance(item, str) or not item for item in value.get("pdf_occurrence_ids", []))
@@ -304,14 +307,12 @@ def load_projection_manifest(
         raise RuntimeError("active intake projection manifest is invalid")
     identities = [item["acquisition_item_id"] for item in value["web_items"]]
     try:
-        valid_dates = all(
-            datetime.strptime(item["publication_date"], "%Y-%m-%d").strftime("%Y-%m-%d")
-            == item["publication_date"]
-            for item in value["web_items"]
-        )
-    except ValueError:
-        valid_dates = False
-    if len(identities) != len(set(identities)) or not valid_dates:
+        for item in value["web_items"]:
+            if item["publication_date"] is not None:
+                _exact_date(item["publication_date"], "publication_date")
+    except ValueError as exc:
+        raise RuntimeError("active intake projection manifest is invalid") from exc
+    if len(identities) != len(set(identities)):
         raise RuntimeError("active intake projection manifest is invalid")
     return value
 
@@ -323,6 +324,7 @@ def _write_projection_manifest(
     web_items: list[dict[str, Any]],
     pdf_occurrence_ids: set[str],
     pdf_calendar_occurrence_ids: set[str] | None = None,
+    rendered_pages: dict[str, str] | None = None,
 ) -> str:
     value = {
         "schema_version": PROJECTION_MANIFEST_SCHEMA,
@@ -331,12 +333,68 @@ def _write_projection_manifest(
         "pdf_occurrence_ids": sorted(pdf_occurrence_ids),
         "pdf_calendar_occurrence_ids": sorted(pdf_calendar_occurrence_ids or []),
     }
+    if rendered_pages is not None:
+        value["wiki_pages"] = {}
+        for name, content in rendered_pages.items():
+            page = content.replace("\n", os.linesep).encode("utf-8")
+            value["wiki_pages"][name] = {"sha256": hashlib.sha256(page).hexdigest(), "size": len(page)}
     payload = (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
     (generation / "intake-manifest.json").write_bytes(payload)
     return hashlib.sha256(payload).hexdigest()
 
 
 _snapshot_registry = snapshot_registry
+
+
+def generation_activation_lock(queue: Path):
+    """Serialize pending changes with the API's final check and active commit."""
+    return transaction_lock(queue, "generation-activation", wait=True)
+
+
+@contextmanager
+def _pending_generation(queue: Path, metadata: dict[str, Any], *, keep_unacknowledged: bool = False):
+    pointer = queue / "pending.json"
+    with generation_activation_lock(queue):
+        if keep_unacknowledged and pointer.exists() and json.loads(pointer.read_bytes()) != metadata:
+            raise RuntimeError("another activation is pending")
+        atomic_write_json(pointer, metadata)
+    interrupted = True
+    try:
+        yield
+        interrupted = False
+    finally:
+        with generation_activation_lock(queue):
+            try:
+                pending = json.loads(pointer.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pending = None
+            if pending == metadata:
+                keep = False
+                if interrupted and keep_unacknowledged:
+                    try:
+                        keep = json.loads((queue / "active.json").read_text(encoding="utf-8")) == metadata
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ValueError):
+                        keep = True  # An unreadable active pointer leaves the switch uncertain.
+                if not keep:
+                    pointer.unlink(missing_ok=True)
+
+
+def activate_intake_projection(pipeline, metadata, *, require_acknowledgment=False):
+    generation = metadata["generation_id"]
+    with _pending_generation(pipeline.queue_dir, metadata, keep_unacknowledged=require_acknowledgment):
+        try:
+            pipeline.reload_chat(generation)
+        except Exception:
+            if require_acknowledgment:
+                raise
+            _, active = pipeline._active_projection()
+            if active is None or active.get("generation_id") != generation:
+                raise
+    _, active = pipeline._active_projection()
+    if active is None or active.get("generation_id") != generation:
+        raise RuntimeError("Chat reload did not activate the requested intake projection")
 
 
 def _projection_contains(
@@ -435,6 +493,17 @@ def approved_projection_snapshot(runtime_wiki_dir: Path, metadata: dict[str, Any
     return snapshot
 
 
+def _approved_pdf_scope(snapshot: Path, *, repository_root: Path) -> tuple[set[str], set[str]]:
+    from .read_api import RegistryReader
+
+    reader = RegistryReader(snapshot, repository_root=repository_root)
+    with reader.public_snapshot(direct=True):
+        articles = {row["occurrence_id"] for item in reader.pdf_articles_all(include_linked=True)
+                    for row in item["occurrences"]}
+        calendars = {row["occurrence_id"] for row in reader.pdf_calendar_items_all()}
+    return articles, calendars
+
+
 def _stored_bundle_occurrence_ids(database: Path, bundle: dict[str, Any]) -> set[str]:
     """Resolve this bundle's natural identities to their persisted occurrence IDs."""
     connection = sqlite3.connect(f"file:{database.resolve()}?mode=ro", uri=True)
@@ -498,28 +567,12 @@ class PdfIntakePipeline:
     def _active_projection(self) -> tuple[Path | None, dict[str, Any] | None]:
         return load_active_projection(self.runtime_wiki_dir, self.active_pointer)
 
-    def _activate(self, metadata: dict[str, Any]) -> None:
+    def _activate(self, metadata: dict[str, Any], *, require_acknowledgment: bool = False) -> None:
         metadata.update(_approved_snapshot_metadata(self.database, Path(metadata["pdf_registry_snapshot"]),
             metadata["pdf_registry_sha256"]))
         if metadata.get("public_registry_revision") is not None and public_revision(self.database) != metadata["public_registry_revision"]:
             raise RuntimeError("approved Registry revision changed before activation")
-        atomic_write_json(self.pending_pointer, metadata)
-        try:
-            self.reload_chat(metadata["generation_id"])
-        except Exception:
-            _, active = self._active_projection()
-            if active is None or active.get("generation_id") != metadata["generation_id"]:
-                raise
-        finally:
-            try:
-                pending = json.loads(self.pending_pointer.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                pending = None
-            if isinstance(pending, dict) and pending.get("generation_id") == metadata["generation_id"]:
-                self.pending_pointer.unlink(missing_ok=True)
-        _, active = self._active_projection()
-        if active is None or active.get("generation_id") != metadata["generation_id"]:
-            raise RuntimeError("Chat reload did not activate the requested PDF Wiki projection")
+        activate_intake_projection(self, metadata, require_acknowledgment=require_acknowledgment)
 
     def _save(self, batch_id: str, status: dict[str, Any], **changes: Any) -> dict[str, Any]:
         return _save_pdf_batch_status(self.queue_dir, batch_id, status, **changes)
@@ -614,7 +667,7 @@ class PdfIntakePipeline:
     def _process_unlocked(self, batch_id: str) -> dict[str, Any]:
         status = read_pdf_batch(self.queue_dir, batch_id)
         if status.get("chat_ready") and status.get("stage") != "pending_review":
-            return status
+            return self._report_completed_batch(status)
         _validate_pdf_binding(status, self.database)
         retry_requested = status.get("stage") in {"queued", "failed"} and bool(status.get("imported"))
         attempt = int(status.get("attempts", 0)) + 1
@@ -673,6 +726,18 @@ class PdfIntakePipeline:
                 scope = (occurrence_ids & set((manifest or {}).get("pdf_occurrence_ids", []))) | (
                     calendar_ids & set((manifest or {}).get("pdf_calendar_occurrence_ids", [])))
                 synced = (active or {}).get("public_registry_revision") == revision
+                confirmation = result or {}
+                error = (result or {}).get("error")
+                if synced and result is None:
+                    confirmation = read_publication_receipt(self.queue_dir)
+                if synced:
+                    check_offline_active_binding(confirmation, active)
+                    if has_offline_publication(confirmation) or "kb_pages_sha256" in active:
+                        readiness_error = self._publication_readiness_error(
+                            confirmation, active, verify_artifacts=result is None and (bool(scope) or not pending_ids),
+                        )
+                        synced = readiness_error is None
+                        error = confirmation.get("confirmation_error") or readiness_error or error
                 ready = synced and (bool(scope) or not pending_ids)
                 prepared = (result or {}).get("prepared_generation")
                 metadata = active if synced else prepared or {}
@@ -684,7 +749,7 @@ class PdfIntakePipeline:
                     public_registry_revision=metadata.get("public_registry_revision") if synced else None,
                     generation_id=metadata.get("generation_id"), manifest_sha256=metadata.get("manifest_sha256"),
                     prepared_generation=prepared,
-                    error=(result or {}).get("error"))
+                    error=error or confirmation.get("confirmation_error"))
             generation = None
             source_registry_sha256 = _file_sha256(self.database)
             if status.get("indexed") and status.get(
@@ -872,25 +937,90 @@ class PdfIntakePipeline:
                 failure_history=history,
             )
 
+    def _publication_readiness_error(
+        self, confirmation: dict[str, Any], active: dict[str, Any], *, verify_artifacts: bool = True,
+    ) -> str | None:
+        from .errors import RegistryError
+        from .prepared_publication import verify_confirmed_readiness
+
+        try:
+            verify_confirmed_readiness(self, confirmation, active, verify_artifacts=verify_artifacts)
+        except (OSError, RegistryError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            return f"{type(exc).__name__}: {exc}"
+        return None
+
+    def _report_completed_batch(self, status: dict[str, Any]) -> dict[str, Any]:
+        try:
+            _, active = self._active_projection()
+        except (OSError, RuntimeError, ValueError):
+            active = None
+        try:
+            confirmation = read_publication_receipt(self.queue_dir)
+            check_offline_active_binding(confirmation, active)
+            if not active:
+                raise RuntimeError("no valid active generation for completed batch")
+            if active.get("generation_id") != status.get("generation_id"):
+                return status
+            if not has_offline_publication(confirmation) and "kb_pages_sha256" not in active:
+                return status
+            if any(status.get(key) != active.get(key) for key in ("manifest_sha256", "public_registry_revision", "registry_database")):
+                raise RuntimeError("completed batch does not match the active publication")
+            error = self._publication_readiness_error(confirmation, active)
+        except (OSError, RuntimeError, ValueError) as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        return {**status, "stage": "failed", "chat_ready": False, "error": error} if error else status
+
     def refresh_checks(self, run_id: str) -> dict[str, Any]:
         """Refresh the existing writer after exact Registry approval."""
         with transaction_lock(self.queue_dir, "intake-writer"):
             return self._refresh_checks_unlocked(run_id)
 
-    def _refresh_checks_unlocked(self, run_id: str) -> dict[str, Any]:
+    def _refresh_checks_unlocked(self, run_id: str, *, expected_prepared: dict[str, Any] | None = None) -> dict[str, Any]:
         prior_generation, metadata = self._active_projection()
         revision = public_revision(self.database)
-        if (prior_generation is None or metadata is None) and revision is None:
-            return {"status": "not_active", "run_id": run_id}
         receipt = self.queue_dir / "public-refresh.json"
         previous = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else {}
+        check_offline_active_binding(previous, metadata)
+        offline_predecessor = has_offline_publication(previous) or "kb_pages_sha256" in (metadata or {})
         prepared = previous.get("prepared_generation")
-        if revision is not None and prepared and prepared.get("public_registry_revision") == revision:
+        adoption = previous.get("offline_adoption")
+        from .prepared_publication import activate_native_successor, register_native_successor
+        matching_revision = revision is not None and prepared and prepared.get("public_registry_revision") == revision
+        if expected_prepared is not None and (prepared != expected_prepared or not adoption):
+            raise RuntimeError("requested prepared publication is no longer registered")
+        if (expected_prepared is not None or (adoption and not previous.get("chat_ready"))) and not matching_revision:
+            raise RuntimeError("approved Registry revision changed before prepared activation")
+        if (prior_generation is None or metadata is None) and revision is None:
+            return {"status": "not_active", "run_id": run_id}
+        if matching_revision:
             generation, prepared = _validated_projection(self.runtime_wiki_dir, prepared)
             if load_projection_manifest(generation, prepared) is None:
                 raise RuntimeError("prepared public generation manifest is missing")
-            approved_projection_snapshot(self.runtime_wiki_dir, prepared, database=self.database)
-            self._activate(prepared)
+            if adoption is None:
+                approved_projection_snapshot(self.runtime_wiki_dir, prepared, database=self.database)
+                if offline_predecessor:
+                    activate_native_successor(self, prepared)
+                else:
+                    self._activate(prepared)
+            else:
+                from .persistent import _exclusive_database_lock
+                from .prepared_publication import check_adoption_state, installed_publication_stamps, verify_artifacts
+
+                with _exclusive_database_lock(self.database):
+                    seal = adoption["seal"]
+                    if seal["metadata"] != prepared:
+                        raise RuntimeError("registered prepared publication seal differs")
+                    with generation_activation_lock(self.queue_dir):
+                        check_adoption_state(self, seal, adoption["expected_active_sha256"], registered=True)
+                    stamps = installed_publication_stamps(self, seal, revision)
+                    verify_artifacts(self, seal, revision)
+                    approved_projection_snapshot(self.runtime_wiki_dir, prepared, database=self.database)
+                    self._activate(prepared, require_acknowledgment=True)
+                    with generation_activation_lock(self.queue_dir):
+                        if check_adoption_state(self, seal, adoption["expected_active_sha256"], registered=True)[1] != prepared:
+                            raise RuntimeError("Chat confirmed different prepared publication metadata")
+                        if installed_publication_stamps(self, seal, revision) != stamps:
+                            raise RuntimeError("prepared files changed during Chat reload")
             return {"status": "chat_ready", "generation_id": generation.name, "run_id": run_id}
         metadata = metadata or {"batch_id": "public-registry", "batch_created_at": "", "projection_kind": "pdf"}
         manifest = load_projection_manifest(prior_generation, metadata)
@@ -902,30 +1032,36 @@ class PdfIntakePipeline:
         digest = _snapshot_registry(self.database, snapshot)
         revision = public_revision(snapshot)
         if revision is not None:
-            from .read_api import RegistryReader
-            reader = RegistryReader(snapshot, repository_root=self.repository_root)
-            with reader.public_snapshot(direct=True):
-                pdf_ids = {row["occurrence_id"] for item in reader.pdf_articles_all(include_linked=True)
-                    for row in item["occurrences"]}
-                calendar_ids = {row["occurrence_id"] for row in reader.pdf_calendar_items_all()}
+            pdf_ids, calendar_ids = _approved_pdf_scope(snapshot, repository_root=self.repository_root)
         web_items = list((manifest or {}).get("web_items", []))
         web_snapshot = _active_registry_snapshot(self.runtime_wiki_dir, metadata, "web", required=bool(web_items))
         generation.mkdir(parents=True)
-        render_runtime_registry(generation, web_database=snapshot if public_revision(snapshot) is not None else web_snapshot, pdf_database=snapshot,
+        record_pages = revision is not None and (offline_predecessor or
+            (not web_items and metadata.get("projection_kind") == "pdf"))
+        rendered = render_runtime_registry(generation, web_database=snapshot if revision is not None else web_snapshot, pdf_database=snapshot,
             manifest={"web_items": web_items, "pdf_occurrence_ids": sorted(pdf_ids),
-                "pdf_calendar_occurrence_ids": sorted(calendar_ids)})
+                "pdf_calendar_occurrence_ids": sorted(calendar_ids)}, fresh_generation=record_pages)
         manifest_sha = _write_projection_manifest(generation, generation_id, web_items=web_items,
-            pdf_occurrence_ids=pdf_ids, pdf_calendar_occurrence_ids=calendar_ids)
+            pdf_occurrence_ids=pdf_ids, pdf_calendar_occurrence_ids=calendar_ids,
+            rendered_pages=rendered if record_pages else None)
+        del rendered  # Release the rendered corpus before Chat builds its index.
         updated = {**metadata, "generation_id": generation_id, "path": str(generation.resolve()),
             "pdf_registry_snapshot": str(snapshot.resolve()), "pdf_registry_sha256": digest,
             "manifest_sha256": manifest_sha, "activated_at": _now(), "check_run_id": run_id}
+        updated.pop("kb_pages_sha256", None)  # The new native generation does not include a prebuilt Chat artifact.
         if metadata.get("projection_kind") != "web":
             updated.update(registry_snapshot=str(snapshot.resolve()), registry_sha256=digest)
         if revision is not None:
             updated.update(_approved_snapshot_metadata(self.database, snapshot, digest))
-            atomic_write_json(receipt, {"batch_id": "public-registry", "stage": "prepared", "chat_ready": False,
-                "public_registry_revision": revision, "prepared_generation": updated, "observed_at": _now()})
-        self._activate(updated)
+            if offline_predecessor:
+                register_native_successor(self, previous, metadata, updated)
+            else:
+                atomic_write_json(receipt, {"batch_id": "public-registry", "stage": "prepared", "chat_ready": False,
+                    "public_registry_revision": revision, "prepared_generation": updated, "observed_at": _now()})
+        if offline_predecessor:
+            activate_native_successor(self, updated)
+        else:
+            self._activate(updated)
         return {"status": "chat_ready", "generation_id": generation_id, "run_id": run_id}
 
     def refresh_publication(self) -> dict[str, Any] | None:
@@ -939,23 +1075,92 @@ class PdfIntakePipeline:
             return {"batch_id": "public-registry", "stage": "failed", "status": "failed", "chat_ready": False,
                 "error": type(exc).__name__, "observed_at": _now()}
 
-    def _refresh_publication_unlocked(self, *, retry: bool = False) -> dict[str, Any] | None:
+    def _refresh_publication_unlocked(
+        self, *, retry: bool = False, expected_prepared: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         revision = public_revision(self.database)
+        if expected_prepared is not None and revision != expected_prepared["public_registry_revision"]:
+            raise RuntimeError("approved Registry revision changed before prepared activation")
         if revision is None:
             return None
         receipt = self.queue_dir / "public-refresh.json"
-        previous = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else {}
-        last_confirmed = previous.get("active_generation") or previous.get("last_confirmed_generation")
+        previous_raw = receipt.read_bytes() if receipt.is_file() else None
+        previous = json.loads(previous_raw) if previous_raw is not None else {}
+        if expected_prepared is not None and (previous.get("prepared_generation") != expected_prepared
+                                               or not previous.get("offline_adoption")):
+            raise RuntimeError("requested prepared publication is no longer registered")
+        if previous.get("stage") == "awaiting_prepared" or (
+                previous.get("offline_adoption") and not previous.get("chat_ready")
+                and previous.get("public_registry_revision") != revision):
+            from climate_delivery.errors import ClimateDeliveryError
+            from .errors import RegistryError
+            from .prepared_publication import find_active_publication, reconcile_superseded_adoption, resume_active_publication
+
+            waiting = None
+            try:
+                if previous.get("public_registry_revision") != revision:
+                    waiting = reconcile_superseded_adoption(self)
+                    if waiting is None:
+                        return None
+                    previous, previous_raw = waiting, receipt.read_bytes()
+                    revision = waiting["public_registry_revision"]
+                _, active = self._active_projection()
+                check_offline_active_binding(previous, active)
+                if (active or {}).get("public_registry_revision") == revision:
+                    registration, archive_sha, superseded = find_active_publication(self, previous, active)
+                    if registration is not None:
+                        return resume_active_publication(self, previous_raw, registration, archive_sha, superseded, apply=True)
+                return waiting
+            except (ClimateDeliveryError, RegistryError, RuntimeError, OSError, ValueError, sqlite3.Error) as exc:
+                if waiting is not None:
+                    return waiting
+                failure = {"batch_id": "public-registry", "stage": "failed", "status": "failed", "chat_ready": False,
+                        "public_registry_revision": revision, "observed_at": _now(),
+                        "error": f"{type(exc).__name__}: {exc}", "active_generation_verified": False}
+                if previous.get("public_registry_revision") == revision:
+                    return {**previous, **failure, "active_generation_verified": False, "confirmation_error": failure["error"]}
+                return failure
+        from .prepared_publication import (
+            archive_refresh_receipt, confirm_committed_preparation, failed_native_successor_of,
+            find_active_publication, publication_active_evidence, resume_active_publication,
+        )
+
+        last_confirmed = previous.get("last_confirmed_generation")
+        if previous.get("active_generation_verified", True):
+            last_confirmed = previous.get("active_generation") or last_confirmed
+        prepared = previous.get("prepared_generation") or {}
+        adoption = previous.get("offline_adoption")
+        offline_workflow = has_offline_publication(previous)
+        active_binding_checked = False
+        attempted_confirmation = False
+        recover_predecessor = False
+        failure_detail = None
         try:
             _, active = self._active_projection()
-            last_confirmed = active or last_confirmed
+            offline_workflow = offline_workflow or "kb_pages_sha256" in (active or {})
+            check_offline_active_binding(previous, active)
+            active_binding_checked = True
+            if not offline_workflow:
+                last_confirmed = active or last_confirmed
             if (active or {}).get("public_registry_revision") == revision:
-                prepared = previous.get("prepared_generation") or {}
-                if (previous.get("chat_ready") or prepared.get("generation_id") != active["generation_id"]
-                        or previous.get("public_registry_revision") != revision):
-                    return None
-                # Chat switched before a crash/lost receipt; record it without replaying reload.
-                result = {"status": "chat_ready", "generation_id": active["generation_id"]}
+                recover_predecessor = expected_prepared is None and failed_native_successor_of(previous, active)
+                if recover_predecessor:
+                    attempted_confirmation = True
+                    registration, archive_sha, superseded = find_active_publication(self, previous, active)
+                    if registration is None:
+                        raise RuntimeError("active predecessor has no verified confirmation")
+                    return resume_active_publication(self, previous_raw, registration, archive_sha, superseded, apply=True)
+                else:
+                    if (previous.get("chat_ready") or prepared.get("generation_id") != active["generation_id"]
+                            or previous.get("public_registry_revision") != revision):
+                        return None
+                    # Chat switched before a crash/lost receipt; record it without replaying reload.
+                    if offline_workflow:
+                        attempted_confirmation = True
+                        if active != prepared:
+                            raise RuntimeError("Chat confirmed different prepared publication metadata")
+                        confirm_committed_preparation(self, adoption, prepared, revision)
+                    result = {"status": "chat_ready", "generation_id": active["generation_id"]}
             else:
                 if active is None:
                     with _read_only_connection(self.database) as connection:
@@ -963,8 +1168,10 @@ class PdfIntakePipeline:
                             return None
                 if not retry and previous.get("public_registry_revision") == revision and previous.get("retry_after") and _now() < previous["retry_after"]:
                     return None
-                result = self._refresh_checks_unlocked("public-" + revision)
+                result = self._refresh_checks_unlocked("public-" + revision, expected_prepared=expected_prepared)
                 _, active = self._active_projection()
+            if expected_prepared is not None and active != expected_prepared:
+                raise RuntimeError("Chat confirmed different prepared publication metadata")
             result.update(batch_id="public-registry", stage="chat_ready", chat_ready=True,
                 public_registry_revision=active["public_registry_revision"], observed_at=_now(),
                 active_generation=active, active_generation_verified=True)
@@ -978,23 +1185,90 @@ class PdfIntakePipeline:
                 result.update(active_generation=actual, active_generation_verified=True)
             except Exception:
                 result.update(active_generation=None, active_generation_verified=False)
-            result["last_confirmed_generation"] = last_confirmed
+            offline_workflow = offline_workflow or "kb_pages_sha256" in (result["active_generation"] or {})
+            if offline_workflow:
+                result.update(publication_active_evidence(previous, result["active_generation"]))
+                result["active_generation_verified"] = False
+            else:
+                result["last_confirmed_generation"] = last_confirmed
+            failure_detail = f"{type(exc).__name__}: {exc}"
+            if attempted_confirmation:
+                result["confirmation_error"] = failure_detail
+            if recover_predecessor or (offline_workflow and not active_binding_checked):
+                if previous.get("offline_successor") is True:
+                    result["offline_successor"] = True
+                return result
         # The old active pointer remains authoritative until reload acknowledges this generation.
-        current = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else {}
-        if current.get("prepared_generation"):
-            result["prepared_generation"] = current["prepared_generation"]
+        current_raw = receipt.read_bytes() if receipt.is_file() else None
+        current = json.loads(current_raw) if current_raw is not None else {}
+        prepared = current.get("prepared_generation")
+        registered = (isinstance(prepared, dict) and current.get("public_registry_revision")
+                      == prepared.get("public_registry_revision") == result["public_registry_revision"])
+        if registered:
+            adoption = current.get("offline_adoption")
+            result["prepared_generation"] = prepared
             actual = result.get("active_generation") or {}
-            if (not result["chat_ready"] and result.get("active_generation_verified")
-                    and actual.get("public_registry_revision") == revision
-                    and actual.get("generation_id") == current["prepared_generation"].get("generation_id")):
-                result = {"batch_id": "public-registry", "stage": "chat_ready", "status": "chat_ready", "chat_ready": True,
-                    "generation_id": actual["generation_id"], "public_registry_revision": revision,
-                    "active_generation": actual, "active_generation_verified": True, "observed_at": _now(),
-                    "prepared_generation": current["prepared_generation"]}
-        atomic_write_json(receipt, result)
+            if not result["chat_ready"] and actual.get("generation_id") == prepared.get("generation_id"):
+                can_confirm = (actual.get("public_registry_revision") == revision
+                               and (expected_prepared is None or actual == expected_prepared))
+                if offline_workflow:
+                    result["active_generation_verified"] = False
+                    if can_confirm and actual == prepared and not attempted_confirmation:
+                        try:
+                            confirm_committed_preparation(self, adoption, prepared, revision)
+                        except Exception as exc:
+                            result["confirmation_error"] = f"{type(exc).__name__}: {exc}"
+                        else:
+                            result["active_generation_verified"] = True
+                if can_confirm and result.get("active_generation_verified"):
+                    result = {"batch_id": "public-registry", "stage": "chat_ready", "status": "chat_ready", "chat_ready": True,
+                        "generation_id": actual["generation_id"], "public_registry_revision": revision,
+                        "active_generation": actual, "active_generation_verified": True, "observed_at": _now(),
+                        "prepared_generation": prepared}
+        failed_before_preparation = not result["chat_ready"] and not registered
+        if registered and current.get("offline_adoption"):
+            result["offline_adoption"] = current["offline_adoption"]
+        if offline_workflow and not result.get("offline_adoption"):
+            result["offline_successor"] = True
+        if failed_before_preparation and failure_detail:
+            result["preparation_error"] = failure_detail
+        if failed_before_preparation and current_raw is not None and (
+                current_raw != previous_raw or (current.get("offline_successor") and self.pending_pointer.exists()
+                                                and current.get("public_registry_revision") != revision)):
+            # A changed receipt or an outstanding activation still owns its registered generation.
+            return result
+
+        if registered and current.get("offline_successor"):
+            for key in ("superseded_pending_sha256", "superseded_receipt_sha256"):
+                if current.get(key):
+                    result[key] = current[key]
+        from climate_delivery.errors import GenerationError
+
+        try:
+            if failed_before_preparation and current_raw is not None:
+                result["superseded_receipt_sha256"] = archive_refresh_receipt(self.queue_dir, current_raw)
+            elif offline_workflow and current.get("stage") == "failed":
+                archived = archive_refresh_receipt(self.queue_dir, current_raw)
+                if result["chat_ready"]:
+                    result["recovered_failure_sha256"] = archived
+            atomic_write_json(receipt, result)
+        except GenerationError as exc:
+            if result["chat_ready"]:
+                raise
+            return {**result, "receipt_error": str(exc)}
+        if offline_workflow and result.get("chat_ready") and result["active_generation"]["projection_kind"] == "web":
+            from .web_ingest_pipeline import confirm_web_batch
+
+            confirm_web_batch(self.queue_dir, result["active_generation"])
         return result
 
     def process_next(self) -> dict[str, Any] | None:
+        if self.pending_pointer.is_file():
+            receipt = self.queue_dir / "public-refresh.json"
+            if receipt.is_file():
+                previous = json.loads(receipt.read_text(encoding="utf-8"))
+                if previous.get("offline_adoption") and not previous.get("chat_ready"):
+                    return self.refresh_publication()
         resumable = {"queued", "processing", "imported", "indexed", "activating"}
         candidates: list[dict[str, Any]] = []
         for status_path in sorted(self.queue_dir.glob("*/status.json")):

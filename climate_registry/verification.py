@@ -7,8 +7,8 @@ import re
 from copy import deepcopy
 
 from .acquisition_review import digest
-from climate_monitor.meeting_fields import MEETING_FIELDS
-from .information_checks import _sha, _check_state, attempt_identity, source_fields, source_revision, verified_packet_from_attempt
+from climate_monitor.meeting_fields import MEETING_FIELDS, key_date_label
+from .information_checks import _check_state, attempt_identity, pdf_source_binding, source_fields, source_revision, verified_packet_from_attempt
 
 PUBLICATION_POLICY = "verified-primary-original-adoption.v1"
 
@@ -56,10 +56,7 @@ def frozen_targets(snapshot):
             item = dict(json.loads(row[payload]), occurrence_id=row["occurrence_id"], source_document_sha256=row["source_document_sha256"])
             if kind == "articles":
                 item["raw_url"] = item.get("raw_url") or row["raw_url"]
-            binding = {k: row[k] for k in ("occurrence_id", identity, "source_document_sha256", "page", "content_sha256")}
-            binding["source_payload_sha256"] = _sha(json.loads(row[payload]))
-            if kind == "articles":
-                binding["raw_url"] = row["raw_url"]
+            binding = pdf_source_binding(row, kind, identity, payload)
             for url in dict.fromkeys((item.get("source_urls") if kind == "meetings" else [item.get("raw_url")]) or [""]):
                 targets.append({"check_kind": kind, "occurrence_id": row["occurrence_id"], "source_url": url or "",
                     "source_revision_sha256": source_revision(kind, item), "fields": source_fields(kind, item),
@@ -79,18 +76,30 @@ def _supported_fields(target, packet):
     return bool(required) and all((packet.get("comparisons") or {}).get(key, {}).get("status") == "supported" for key in required)
 
 
-def review_context(connection, *, candidate_sha256=None):
-    """Small immutable receipts, read in the same transaction as candidate evidence."""
+def review_context(connection, *, candidate_sha256=None, bound_snapshots=None):
+    """Read immutable receipts for already bound snapshots or a standalone review scan."""
     values = {}
     review_query = "SELECT review_id,candidate_sha256,status,receipt_json FROM registry_reviews WHERE status='pass'"
     review_parameters = ()
-    if candidate_sha256 is not None:
+    if bound_snapshots is not None:
+        if not bound_snapshots:
+            return values
+        review_query += " AND candidate_sha256 IN (SELECT value FROM json_each(?))"
+        review_parameters = (json.dumps(list(bound_snapshots)),)
+    elif candidate_sha256 is not None:
         review_query += " AND candidate_sha256=?"
         review_parameters = (candidate_sha256,)
     for row in connection.execute(review_query, review_parameters):
         item = dict(row) if hasattr(row, "keys") else dict(zip(("review_id", "candidate_sha256", "status", "receipt_json"), row))
         values.setdefault(item["candidate_sha256"], []).append(item)
     from .enrichment_contract import approval_context
+    if bound_snapshots is not None:
+        for sha in values:
+            snapshot = bound_snapshots[sha]
+            scope = snapshot.get("enrichment_scope")
+            if isinstance(scope, dict) and scope.get("operation_scope") is not None:
+                values[sha] = approval_context(connection, snapshot, values[sha])
+        return values
     for sha in values:
         row = connection.execute("SELECT candidate_sha256,snapshot_json FROM registry_candidates WHERE candidate_sha256=? AND json_extract(snapshot_json,'$.enrichment_scope.operation_scope') IS NOT NULL", (sha,)).fetchone()
         if row and row[0] in values:
@@ -274,6 +283,9 @@ def evaluate_snapshot(snapshot, *, reviews=(), packet_cache=None, candidate_bind
                 packet = verified_packet_from_attempt(row, packet_cache=packet_cache, candidate_binding=candidate_binding)
                 if any(packet.get(k) != row[k] for k in ("checked_at", "access_status", "verification_status")):
                     reason = "invalid_check_packet"
+                elif (target["source_binding"].get("calendar_action")
+                        and packet.get("schema_version") not in {"owner-agent-information-check.v1", "owner-agent-information-check.v2"}):
+                    reason = "calendar_action_owner_review_required"
                 elif packet.get("schema_version") == "manual-website-verification.v1":
                     reason, manual = _manual_public_facts(snapshot, target, row, packet, reviews)
                 elif packet.get("schema_version") in {"owner-agent-information-check.v1", "owner-agent-information-check.v2"}:
@@ -329,6 +341,7 @@ def evaluate_snapshot(snapshot, *, reviews=(), packet_cache=None, candidate_bind
         effective = dict(packet, source_url=target["source_url"], website_candidate=packet.get("website_candidate"))
         if owner:
             effective["website_candidate"] = owner["public_fields"] if prefix == "meeting" else None
+            effective["verification_status"] = owner["verification_status"]
         effective.setdefault("checked_at", "")
         effective.setdefault("access_status", "unchecked")
         effective.setdefault("verification_status", "unchecked")
@@ -528,6 +541,8 @@ def public_snapshot_view(snapshot, verdict, canonical=None, primary_display=None
                     if checked_url != owner["source_url"]:
                         public["original_source_url"] = owner["source_url"]
                     public = {**{key: None for key in MEETING_FIELDS}, **public, "source_urls": [checked_url]}
+                    if key_date_label(public):
+                        public["kind"] = public["event_type"]
                     public["summary"] = ""
                     row.update(name=public["name"], raw_date=public.get("raw_date") or "", start_date=public.get("start_date"),
                         end_date=public.get("end_date"), date_precision=public["date_precision"], summary="", type_safe_classification_json=None)
@@ -810,6 +825,8 @@ def public_snapshot_view(snapshot, verdict, canonical=None, primary_display=None
                 from .enrichment_contract import inherited_editorial_projection
                 view["derived_display"].update(inherited_editorial_projection(snapshot))
             view["derived_display"]["checked_source_url"] = owner.get("final_url") or owner["source_url"]
+            if owner.get("source_representation"):
+                view["derived_display"]["original_source_url"] = owner["source_url"]
             if owner["public_fields"].get("publication_date"):
                 view["derived_display"].update(publication_date=owner["public_fields"]["publication_date"],
                     publication_date_evidence=owner.get("publication_date_evidence"))

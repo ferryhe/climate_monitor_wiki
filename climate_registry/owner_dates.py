@@ -1,14 +1,17 @@
 """Selective article date checks inherit an exact approved factual scope."""
 from __future__ import annotations
 
+from base64 import b64decode
 from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
+import unicodedata
 
 from .acquisition_review import digest, timestamp
-from .information_checks import _json, _sha, DATE_ONLY_CHECK_VERSION
+from .information_checks import _json, _sha, DATE_ONLY_CHECK_VERSION, verified_packet_from_attempt
 
 DATE_CHECK_VERSION = DATE_ONLY_CHECK_VERSION
 DATE_REVIEW_VERSION = "owner-agent-publication-date-review.v1"
@@ -17,7 +20,15 @@ ACTIVITY_REVIEW_VERSION = "owner-agent-article-activity-dates-review.v1"
 OVERLAY = "publication_date_only"
 DATE_FIELDS_SCOPE = "article_date_fields_only"
 ACTIVITY_SCOPE = "article_activity_dates_only"
-DATE_PUBLIC_FIELDS = {"publication_date", "updated_date", "revision_date"}
+REVIEWED_COLLECTION = "reviewed_collection_at"
+PDF_SOURCE_DATES = "reviewed_pdf_source_dates"
+_HTML_EXTRACTION = "BeautifulSoup html.parser; UTF-8 text"
+_PDF_EXTRACTION = {
+    "pdftotext -layout; UTF-8 whitespace normalized": "-layout",
+    "pdftotext -raw; UTF-8 whitespace normalized": "-raw",
+    "pdftotext -raw; UTF-8 whitespace normalized; NFKC": "-raw",
+}
+DATE_PUBLIC_FIELDS = {"publication_date", "updated_date", "revision_date", REVIEWED_COLLECTION}
 DATE_SEMANTICS = "typed-article-dates.v2"
 MANUAL_AUTHORIZATION = "human-article-date-authorization.v1"
 BASELINE_PROJECTION = "registry-date-baseline.current.v1"
@@ -216,6 +227,8 @@ def _date_fields(plan):
     if (plan.get("scope") != DATE_FIELDS_SCOPE or not isinstance(fields, list)
             or not fields or len(fields) != len(set(fields)) or set(fields) - DATE_PUBLIC_FIELDS):
         raise ValueError("date-field scope must select one or more supported date fields")
+    if REVIEWED_COLLECTION in fields and (fields != [REVIEWED_COLLECTION] or plan.get("entity_kind") != "pdf_article"):
+        raise ValueError("reviewed collection requires a separate PDF article date check")
     return fields
 
 
@@ -270,6 +283,8 @@ def _nondate(value, date_fields=("publication_date",)):
     value = deepcopy(value)
     value.pop("_approved_candidate_sha256", None)
     display = value.get("derived_display", {})
+    # This index is reconstructed from the exact date scopes in the approved chain.
+    display.pop(PDF_SOURCE_DATES, None)
     overrides = display.get("manual_date_overrides", {})
     for field in date_fields:
         overrides.pop(field, None)
@@ -321,11 +336,12 @@ def date_plan(connection, plan, *, fields=None, activity_dates_only=False):
         plan["source_date_resolution"] = "current-approved-version.v1"
     if activity_dates_only:
         plan["activity_targets"] = _activity_events(view)
+    _date_fields(plan)
     return {"schema_version": DATE_CHECK_VERSION, "plan": plan, "actor": {"id": "", "task_id": ""},
         "authorization_reference": "", "audit_reference": "", "checked_at": "", "observations": []}
 
 
-def validate_date_manifest(manifest):
+def validate_date_manifest(manifest, *, strict_ranges=False):
     from .owner_checks import PLAN_VERSION, _actor, _nonempty, validate_observation
     if not isinstance(manifest, dict) or not isinstance(manifest.get("plan"), dict):
         raise ValueError("article date check and plan must be objects")
@@ -350,6 +366,11 @@ def validate_date_manifest(manifest):
         raise ValueError("date source is outside the inherited approved scope")
     if set(entry.get("public_fields", {})) != (set(fields) - {"is_activity"}):
         raise ValueError("date evidence must exactly match the selected date fields")
+    if fields == [REVIEWED_COLLECTION]:
+        _validate_collection_entry(manifest, entry)
+        return
+    if "collection_archive" in manifest:
+        raise ValueError("collection archive requires its own PDF article date check")
     if manifest.get("manual_authorization") is not None:
         _validate_manual(manifest)
         return
@@ -357,9 +378,115 @@ def validate_date_manifest(manifest):
         publication_date_only=plan.get("scope") == "article_publication_date_only",
         date_fields_only=plan.get("scope") == DATE_FIELDS_SCOPE,
         activity_dates_only=plan.get("scope") == ACTIVITY_SCOPE,
-        strict_date_types=plan.get("date_semantics") == DATE_SEMANTICS)
+        strict_date_types=plan.get("date_semantics") == DATE_SEMANTICS,
+        strict_ranges=strict_ranges)
     if timestamp(entry["capture"]["captured_at"]) > timestamp(manifest["checked_at"]):
         raise ValueError("source capture is later than its check")
+
+
+def _validate_collection_entry(manifest, entry):
+    from .article_dates import _collection_timestamp
+    from .owner_checks import _url
+    if ("manual_authorization" in manifest or set(entry) != {"target", "public_fields", "field_evidence"}
+            or set(entry["field_evidence"]) != {REVIEWED_COLLECTION}):
+        raise ValueError("reviewed collection requires exact source evidence and independent review")
+    proof = entry["field_evidence"][REVIEWED_COLLECTION]
+    hashes = ("source_bytes_sha256", "capture_metadata_sha256", "prior_packet_sha256", "derived_text_sha256")
+    target = entry["target"]
+    captured_at = _collection_timestamp(proof["captured_at"])
+    if (set(proof) != {"captured_at", "prior_captured_at", "source_url", "final_url", "http_status",
+                "media_type", "extraction_method", *hashes}
+            or any(not re.fullmatch(r"[0-9a-f]{64}", proof[key]) for key in hashes)
+            or captured_at != entry["public_fields"][REVIEWED_COLLECTION]
+            or timestamp(captured_at) > timestamp(manifest["checked_at"])
+            or timestamp(_collection_timestamp(proof["prior_captured_at"])) > timestamp(captured_at)
+            or proof["source_url"] != target["source_url"] or proof["media_type"] not in {"text/html", "application/pdf"}
+            or proof["media_type"] == "text/html" and proof["captured_at"] != proof["prior_captured_at"]
+            or target["entity_kind"] != "pdf_article" or target["entity_id"] != manifest["plan"]["entity_id"]
+            or target["check_kind"] != "articles" or type(proof["http_status"]) is not int
+            or proof["http_status"] != 200):
+        raise ValueError("collection evidence must bind a successful same-article HTTP 200 capture and UTC time")
+    methods = {_HTML_EXTRACTION} if proof["media_type"] == "text/html" else _PDF_EXTRACTION
+    if not isinstance(proof["extraction_method"], str) or proof["extraction_method"] not in methods:
+        raise ValueError("collection evidence lacks the approved archive extraction method")
+    _url(proof["source_url"])
+    _url(proof["final_url"])
+
+
+def _extract_archived_collection_text(body, method):
+    try:
+        if method == _HTML_EXTRACTION:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(body.decode("utf-8"), "html.parser")
+            for node in soup(["script", "style", "noscript"]):
+                node.decompose()
+            return soup.get_text("\n", strip=True)
+        option = _PDF_EXTRACTION[method]
+        result = subprocess.run(["pdftotext", option, "-enc", "UTF-8", "-", "-"],
+            input=body, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=True)
+        derived = result.stdout.decode("utf-8")
+        if method.endswith("NFKC"):
+            derived = unicodedata.normalize("NFKC", derived)
+        return " ".join(derived.split())
+    except (ImportError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise ValueError("collection archive cannot be verified by its declared extraction method") from exc
+
+
+def _check_collection_archive(proof, archive, baseline_sha):
+    if not isinstance(archive, dict) or set(archive) != {"metadata_base64", "source_bytes_base64"}:
+        raise ValueError("collection staging requires the original response and capture metadata")
+    metadata = b64decode(archive["metadata_base64"], validate=True)
+    body = b64decode(archive["source_bytes_base64"], validate=True)
+    if (not body.strip() or hashlib.sha256(body).hexdigest() != proof["source_bytes_sha256"]
+            or hashlib.sha256(metadata).hexdigest() != proof["capture_metadata_sha256"]):
+        raise ValueError("collection archive bytes differ from the frozen evidence SHA")
+    record = json.loads(metadata)
+    if not isinstance(record, dict):
+        raise ValueError("collection capture metadata must be an object")
+    if proof["media_type"] == "text/html":
+        fields = {"requested": proof["source_url"], "final": proof["final_url"], "at": proof["captured_at"],
+            "http": proof["http_status"], "bytes_sha256": proof["source_bytes_sha256"], "status": "captured",
+            "tool": "climate_registry.fetch.fetch_document", "format": "HTML"}
+        mime = record.get("mime")
+        status = record.get("http")
+    else:
+        fields = {"requested_url": proof["source_url"], "final_url": proof["final_url"], "completed_at": proof["captured_at"],
+            "http_status": proof["http_status"], "sha256": proof["source_bytes_sha256"], "existing_sha256": proof["source_bytes_sha256"],
+            "bytes": len(body), "approved_candidate_sha256": baseline_sha, "approved_packet_capture_sha256": proof["derived_text_sha256"],
+            "extracted_text_sha256": proof["derived_text_sha256"], "extraction_method": proof["extraction_method"],
+            "original_sha_matches": True, "approved_packet_text_matches": True}
+        mime = record.get("content_type")
+        status = record.get("http_status")
+        from .article_dates import _collection_timestamp
+        if (record.get("original_sha_matches") is not True or record.get("approved_packet_text_matches") is not True
+                or not body.startswith(b"%PDF-") or not (timestamp(_collection_timestamp(record["request_started_at"]))
+                <= timestamp(_collection_timestamp(record["response_headers_at"])) <= timestamp(proof["captured_at"]))):
+            raise ValueError("collection PDF recapture is missing exact response chronology or original bytes")
+    if (type(status) is not int or not isinstance(mime, str) or mime.split(";", 1)[0].strip().lower() != proof["media_type"]
+            or any(record.get(key) != value for key, value in fields.items())):
+        raise ValueError("collection archive does not contain the exact successful HTTP capture")
+    derived = _extract_archived_collection_text(body, proof["extraction_method"])
+    if not derived or hashlib.sha256(derived.encode("utf-8")).hexdigest() != proof["derived_text_sha256"]:
+        raise ValueError("collection archive re-extraction does not match the approved capture text SHA")
+
+
+def _check_collection_binding(base, verdict, entry):
+    proof, target = entry["field_evidence"][REVIEWED_COLLECTION], entry["target"]
+    approved = verdict.get("observations", {}).get(target["occurrence_id"], {})
+    sources = approved["sources"] if approved.get("verified") else []
+    source = next((source for source in sources if source["reason"] is None
+        and source["source_url"] == proof["source_url"] and source["packet_sha256"] == proof["prior_packet_sha256"]
+        and source["reader_body_sha256"] == proof["derived_text_sha256"]), None)
+    if source is None:
+        raise ValueError("collection does not bind an approved same-article source packet")
+    row = next(row for row in base["tables"]["article_check_attempts"] if row["attempt_id"] == source["attempt_id"])
+    packet = verified_packet_from_attempt(row)
+    observation = packet.get("owner_observation", {})
+    capture = observation.get("capture", {})
+    if (observation.get("target") != target or observation.get("access_status") != "accessible"
+            or capture.get("captured_at") != proof["prior_captured_at"] or capture.get("requested_url") != proof["source_url"]
+            or capture.get("final_url") != proof["final_url"] or capture.get("sha256") != proof["derived_text_sha256"]):
+        raise ValueError("collection evidence differs from the approved capture")
 
 
 def _frozen_scope(snapshot):
@@ -406,6 +533,10 @@ def _frozen_scope(snapshot):
     if (digest(view) != plan["baseline_public_projection_sha256"]
             or digest(_nondate(view, fields)) != plan["nondate_scope_sha256"]):
         raise ValueError("date-only inherited public or non-date scope hash differs")
+    if fields == [REVIEWED_COLLECTION]:
+        if "collection_archive" in manifest:
+            raise ValueError("collection archives must remain outside frozen candidates")
+        _check_collection_binding(base, verdict, manifest["observations"][0])
     run, attempt = overlay["run"], overlay["attempt"]
     target = manifest["observations"][0]["target"]
     packet = {"schema_version": DATE_CHECK_VERSION, "owner_manifest": manifest}
@@ -442,8 +573,14 @@ def _attempt(manifest, run_id):
 def ingest_date_check(connection, database, manifest, apply):
     from .owner_checks import _plan
     from .publication import stage_snapshot
-    run = _run(manifest)
     plan = manifest["plan"]
+    is_collection = _date_fields(plan) == [REVIEWED_COLLECTION]
+    if is_collection:
+        _check_collection_archive(manifest["observations"][0]["field_evidence"][REVIEWED_COLLECTION],
+            manifest.get("collection_archive"), plan["baseline_candidate_sha256"])
+        # The exact proof hashes travel in the candidate. Raw response bytes stay with the review archive.
+        manifest = {key: value for key, value in manifest.items() if key != "collection_archive"}
+    run = _run(manifest)
     if plan.get("date_semantics") != DATE_SEMANTICS:
         raise ValueError("new date writes require the current typed-date plan")
     latest = connection.execute("SELECT c.snapshot_json FROM registry_publication p JOIN registry_candidates c ON c.candidate_sha256=p.latest_candidate_sha256 WHERE p.entity_kind=? AND p.entity_id=?", (plan["entity_kind"], plan["entity_id"])).fetchone()
@@ -452,14 +589,21 @@ def ingest_date_check(connection, database, manifest, apply):
         _current_binding(connection, snapshot, allow_published=True)
         _frozen_scope(snapshot)
         return {"status": "no-op", "run_id": run["run_id"], "candidate_sha256": digest(snapshot)}
+    validate_date_manifest(manifest, strict_ranges=True)
     current = date_plan(connection, _plan(connection, database, plan["entity_kind"], plan["entity_id"]),
         fields=plan.get("date_fields") if plan.get("scope") == DATE_FIELDS_SCOPE else None,
         activity_dates_only=plan.get("scope") == ACTIVITY_SCOPE)["plan"]
     if current != plan:
         raise ValueError("date-only owner check plan is stale")
+    if is_collection:
+        base = json.loads(connection.execute("SELECT snapshot_json FROM registry_candidates WHERE candidate_sha256=?",
+            (plan["baseline_candidate_sha256"],)).fetchone()[0])
+        _, verdict = _baseline_view(base, plan["baseline_reviews"])
+        _check_collection_binding(base, verdict, manifest["observations"][0])
     if not apply:
         return {"status": "dry_run", "run_id": run["run_id"]}
-    base = json.loads(connection.execute("SELECT snapshot_json FROM registry_candidates WHERE candidate_sha256=?", (plan["baseline_candidate_sha256"],)).fetchone()[0])
+    if not is_collection:
+        base = json.loads(connection.execute("SELECT snapshot_json FROM registry_candidates WHERE candidate_sha256=?", (plan["baseline_candidate_sha256"],)).fetchone()[0])
     attempt = _attempt(manifest, run["run_id"])
     for table, row in (("article_check_runs", run), ("article_check_attempts", attempt)):
         columns = list(row)
@@ -531,18 +675,23 @@ def validate_date_review(snapshot, receipt):
         raise ValueError("date-only independent review references and reason are required")
 
 
+def _date_review_proof(sha, reviews):
+    for row in reviews:
+        if row.get("candidate_sha256") != sha or row.get("status") != "pass":
+            continue
+        receipt = json.loads(row["receipt_json"])
+        if row.get("review_id") == digest([sha, "pass", receipt]):
+            return {"receipt": receipt, "review_id": row["review_id"]}
+    return None
+
+
 def date_verdict(snapshot, reviews):
     try:
         _, verdict, _ = _frozen_scope(snapshot)
-        sha = digest(snapshot)
-        for row in reviews:
-            if row.get("candidate_sha256") != sha or row.get("status") != "pass":
-                continue
-            receipt = json.loads(row["receipt_json"])
-            if row.get("review_id") != digest([sha, "pass", receipt]):
-                continue
-            validate_date_review(snapshot, receipt)
-            return {**verdict, OVERLAY: {"receipt": receipt, "review_id": row["review_id"]}}
+        proof = _date_review_proof(digest(snapshot), reviews)
+        if proof is not None:
+            validate_date_review(snapshot, proof["receipt"])
+            return {**verdict, OVERLAY: proof}
     except (ValueError, KeyError, TypeError):
         pass
     return {"eligible": False, "primary": None, "observations": {}, "reviewed_summary": None,
@@ -558,8 +707,108 @@ def date_proposed_view(snapshot):
     return _date_view(snapshot, None)
 
 
+def _pdf_article_source_binding(verdict, entry, *, publication=False):
+    target, capture = entry["target"], entry["capture"]
+    if target["entity_kind"] != "pdf_article":
+        return None
+    observation = verdict.get("observations", {}).get(target["occurrence_id"], {})
+    owner = observation.get("owner_agent_verification") or {}
+    if not observation.get("verified") or not owner.get("review_id"):
+        return None
+    exact_capture = (capture["requested_url"] == owner.get("source_url")
+        and capture["final_url"] == owner.get("final_url"))
+    same_article_publication = publication and entry["source_identity"]["article_url"] == target["source_url"]
+    if not (exact_capture or same_article_publication):
+        return None
+    approved = next((source for source in observation["sources"] if source["reason"] is None
+        and source["source_url"] == target["source_url"]
+        and source["source_revision_sha256"] == target["source_revision_sha256"]
+        and source["reader_body_sha256"] == owner["capture_sha256"]), None)
+    if approved is not None:
+        return {"occurrence_id": target["occurrence_id"], "source_url": owner["source_url"],
+            "final_url": owner["final_url"], "capture_sha256": owner["capture_sha256"],
+            "owner_review_id": owner["review_id"], "packet_sha256": approved["packet_sha256"],
+            "source_revision_sha256": target["source_revision_sha256"]}
+
+
+def _source_date_fields(overlay, field, proof, *, binding=None):
+    manifest = overlay["manifest"]
+    entry = manifest["observations"][0]
+    date_proof = entry["field_evidence"][field]
+    evidence = {"text": date_proof["excerpt"], "date_kind": date_proof["date_kind"],
+        "source_url": entry["capture"]["requested_url"], "final_url": entry["capture"]["final_url"],
+        "capture_sha256": entry["capture"]["sha256"], "source_identity": entry["source_identity"],
+        "source_system": "owner_agent"}
+    if binding is not None:
+        evidence["source_binding"] = binding
+    if proof is not None:
+        evidence.update(table="registry_reviews", record_id=proof["review_id"])
+    if manifest["plan"].get("date_semantics") == DATE_SEMANTICS:
+        evidence["captured_at"] = entry["capture"]["captured_at"]
+    if date_proof.get("date_precision") is not None:
+        evidence["source_date_precision"] = date_proof["date_precision"]
+    if date_proof.get("date_format") is not None:
+        evidence["date_format"] = date_proof["date_format"]
+    if date_proof.get("date_normalization") == "month_midpoint":
+        evidence["source_date_precision"] = "month"
+        evidence["date_normalization"] = "month_midpoint"
+    verification = {"verification_basis": DATE_CHECK_VERSION, "review_scope": manifest["plan"]["scope"],
+        "baseline_candidate_sha256": overlay["baseline_candidate_sha256"],
+        "actor": manifest["actor"], "checked_at": manifest["checked_at"],
+        "source_url": entry["target"]["source_url"], "capture_sha256": entry["capture"]["sha256"]}
+    if proof is not None:
+        verification.update(review_id=proof["review_id"], reviewer=proof["receipt"]["actor"])
+    else:
+        verification["review_status"] = "pending"
+    if "baseline_content_version_id" in manifest["plan"]:
+        verification["content_version_id"] = manifest["plan"]["baseline_content_version_id"]
+    return {field: entry["public_fields"][field], field + "_evidence": evidence, field + "_verification": verification}
+
+
+def _retain_pdf_source_dates(dates, overlay, verdict, proof):
+    manifest = overlay["manifest"]
+    if manifest.get("manual_authorization"):
+        return
+    entry = manifest["observations"][0]
+    fields = set(_date_fields(manifest["plan"])) & {"publication_date", "updated_date", "revision_date"}
+    for field in sorted(fields):
+        binding = _pdf_article_source_binding(verdict, entry, publication=field == "publication_date")
+        if binding is not None:
+            occurrence = dates.setdefault(binding["occurrence_id"], {})
+            if field not in occurrence:
+                occurrence.update(_source_date_fields(overlay, field, proof, binding=binding))
+
+
+def _previous_pdf_source_dates(overlay, verdict, current_proof=None):
+    dates = {}
+    if current_proof is not None:
+        _retain_pdf_source_dates(dates, overlay, verdict, current_proof)
+    child = overlay
+    # _frozen_scope has recursively validated these exact inherited approvals.
+    while previous := child.get("inherited_date_overlay"):
+        manifest = previous["manifest"]
+        fields = set(_date_fields(manifest["plan"])) & {"publication_date", "updated_date", "revision_date"}
+        if fields and not manifest.get("manual_authorization"):
+            sha = child["baseline_candidate_sha256"]
+            proof = _date_review_proof(sha, child["manifest"]["plan"]["baseline_reviews"])
+            if proof is None:
+                raise ValueError("inherited PDF date scope has no independent approval")
+            _retain_pdf_source_dates(dates, previous, verdict, proof)
+        child = previous
+    return dates
+
+
+def approved_pdf_date_context(snapshot, verdict):
+    """Recover exact already-approved date scopes for a legacy PDF detail read."""
+    proof = verdict.get(OVERLAY)
+    if snapshot["entity_kind"] != "pdf_article" or not verdict.get("eligible") or proof is None:
+        return None
+    dates = _previous_pdf_source_dates(snapshot[OVERLAY], verdict, current_proof=proof)
+    return {"primary_occurrence_id": verdict["primary"]["occurrence_id"], "occurrences": dates}
+
+
 def _date_view(snapshot, proof):
-    view, _, overlay = _frozen_scope(snapshot)
+    view, verdict, overlay = _frozen_scope(snapshot)
     manifest = overlay["manifest"]
     entry = manifest["observations"][0]
     fields = _date_fields(manifest["plan"])
@@ -567,6 +816,21 @@ def _date_view(snapshot, proof):
     if manifest["plan"]["scope"] == ACTIVITY_SCOPE and proof is not None:
         _append_activity_rows(view, entry, manifest, proof)
     for field in fields if manifest["plan"]["scope"] != ACTIVITY_SCOPE else []:
+        if field == REVIEWED_COLLECTION:
+            evidence = dict(entry["field_evidence"][field])
+            binding = _pdf_article_source_binding(verdict, {**entry, "capture": {
+                "requested_url": evidence["source_url"], "final_url": evidence["final_url"]}})
+            if binding is None or binding["packet_sha256"] != evidence["prior_packet_sha256"]:
+                raise ValueError("collection evidence has no exact reviewed PDF occurrence")
+            evidence["source_binding"] = binding
+            if proof is not None:
+                evidence["review_id"] = proof["review_id"]
+            if PDF_SOURCE_DATES not in display:
+                display[PDF_SOURCE_DATES] = {"primary_occurrence_id": verdict["primary"]["occurrence_id"],
+                    "occurrences": _previous_pdf_source_dates(overlay, verdict)}
+            dates = display[PDF_SOURCE_DATES]["occurrences"].setdefault(binding["occurrence_id"], {})
+            dates.update({field: entry["public_fields"][field], field + "_evidence": evidence})
+            continue
         if manifest.get("manual_authorization"):
             authorization = manifest["manual_authorization"]
             date_proof = entry["field_evidence"][field]
@@ -611,35 +875,13 @@ def _date_view(snapshot, proof):
                 raise ValueError("active human date override requires an explicit human replacement")
             # A source proposal cannot displace the effective human instruction.
             continue
-        date_proof = entry["field_evidence"][field]
-        evidence = {"text": date_proof["excerpt"], "date_kind": date_proof["date_kind"],
-            "source_url": entry["capture"]["requested_url"], "final_url": entry["capture"]["final_url"],
-            "capture_sha256": entry["capture"]["sha256"], "source_identity": entry["source_identity"],
-            "source_system": "owner_agent"}
-        if proof is not None:
-            evidence.update(table="registry_reviews", record_id=proof["review_id"])
-        if manifest["plan"].get("date_semantics") == DATE_SEMANTICS:
-            evidence["captured_at"] = entry["capture"]["captured_at"]
-        if date_proof.get("date_precision") is not None:
-            evidence["source_date_precision"] = date_proof["date_precision"]
-        if date_proof.get("date_format") is not None:
-            evidence["date_format"] = date_proof["date_format"]
-        if date_proof.get("date_normalization") == "month_midpoint":
-            evidence["source_date_precision"] = "month"
-            evidence["date_normalization"] = "month_midpoint"
-        date_verification = {"verification_basis": DATE_CHECK_VERSION,
-            "review_scope": manifest["plan"]["scope"],
-            "baseline_candidate_sha256": overlay["baseline_candidate_sha256"],
-            "actor": manifest["actor"], "checked_at": manifest["checked_at"],
-            "source_url": entry["target"]["source_url"], "capture_sha256": entry["capture"]["sha256"]}
-        if proof is not None:
-            date_verification.update(review_id=proof["review_id"], reviewer=proof["receipt"]["actor"])
-        else:
-            date_verification["review_status"] = "pending"
-        if "baseline_content_version_id" in manifest["plan"]:
-            date_verification["content_version_id"] = manifest["plan"]["baseline_content_version_id"]
-        display.update({field: entry["public_fields"][field], field + "_evidence": evidence,
-            field + "_verification": date_verification})
+        binding = (_pdf_article_source_binding(verdict, entry, publication=field == "publication_date")
+            if PDF_SOURCE_DATES in display else None)
+        date_fields = _source_date_fields(overlay, field, proof, binding=binding)
+        display.update(date_fields)
+        if binding is not None:
+            dates = display[PDF_SOURCE_DATES]["occurrences"].setdefault(binding["occurrence_id"], {})
+            dates.update(date_fields)
     # Readers apply the date after validating the inherited source's own fields.
     if proof is not None:
         view["_approved_candidate_sha256"] = digest(snapshot)
@@ -941,6 +1183,8 @@ def approve_date_check(connection, database, snapshot, receipt, apply):
     sha = digest(snapshot)
     review_id = digest([sha, "pass", receipt])
     existing = connection.execute("SELECT 1 FROM registry_reviews WHERE review_id=?", (review_id,)).fetchone()
+    if not existing:
+        validate_date_manifest(snapshot[OVERLAY]["manifest"], strict_ranges=True)
     _current_binding(connection, snapshot, allow_published=bool(existing))
     proof = {"review_id": review_id, "candidate_sha256": sha, "status": "pass", "receipt_json": _json(receipt)}
     verdict = date_verdict(snapshot, [proof])
@@ -966,8 +1210,9 @@ def _same_public_dtos(connection, database, baseline, view, *, date_fields=("pub
     reader._date_review_context = review_context
 
     fields = date_fields
-    date_keys = {key for field in fields for key in (field, field + "_evidence", field + "_verification")}
-    date_keys.update({"manual_date_overrides", "content_date", "content_date_basis", "content_date_label",
+    public_date_fields = DATE_PUBLIC_FIELDS if REVIEWED_COLLECTION in fields else fields
+    date_keys = {key for field in public_date_fields for key in (field, field + "_evidence", field + "_verification")}
+    date_keys.update({PDF_SOURCE_DATES, "manual_date_overrides", "content_date", "content_date_basis", "content_date_label",
         "content_date_evidence", "content_date_authority", "content_date_precision", "content_date_normalization", "content_update_candidate_sha256"})
 
     def nondate(value):

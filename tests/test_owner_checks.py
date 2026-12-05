@@ -444,6 +444,707 @@ def test_owner_meeting_does_not_publish_original_extra_facts_and_keeps_report_me
     check(RegistryReader.from_public_export(root))
 
 
+def _key_date_manifest(database, identity, label, date, quote, conditions, *, occurrence=None, name=None):
+    name = name or ("Amendments to Greenhouse Gas Emissions Disclosures" if label == "effective_date"
+        else "Adaptation indicator metadata")
+    fields = {"name": name, "event_type": "effective_date" if label == "effective_date" else "deadline",
+        "date_precision": "day", "raw_date": conditions}
+    if label == "effective_date":
+        fields["start_date"] = date
+    else:
+        fields.update(deadline_type="submission", deadline_date=date)
+    manifest = _manifest(database, kind="pdf_meeting", identity=identity, occurrence=occurrence or identity + "-occ",
+        fields=fields, body=f"{name}\n{conditions}")
+    evidence = manifest["observations"][0]["field_evidence"]
+    for key, proof in evidence.items():
+        if key != "name":
+            proof.update(record_context=conditions, excerpt=conditions if key == "raw_date" else quote)
+    for key in ("event_type", "deadline_type"):
+        if key in evidence:
+            evidence[key]["excerpt"] = "effective" if label == "effective_date" else "submit"
+    return manifest
+
+
+def _replace_owner_capture(entry, body):
+    encoded = body.encode()
+    entry["capture"].update(text=body, bytes_base64=base64.b64encode(encoded).decode(),
+        sha256=hashlib.sha256(encoded).hexdigest())
+
+
+def test_pdf_key_date_types_are_reviewed_precise_and_sorted_everywhere(tmp_path):
+    from datetime import datetime, timezone
+    from agentic_wiki import AgenticWikiResponder
+    from agentic_wiki.chat_evidence import EvidenceTurn
+    from climate_delivery.templates.adapters import _key_date_rows
+    from climate_registry.acceptance import _event_date_evidence
+    from climate_registry.display import display_snapshot
+    from climate_registry.publication import public_revision
+
+    database = _database(tmp_path)
+    with sqlite3.connect(database) as db:
+        for identity in ("effective", "submission", "conference"):
+            row = {"event_id": identity, "occurrence_id": identity + "-occ", "name": identity,
+                "kind": "launch", "raw_date": "1 Jan 2027", "start_date": "2027-01-01", "date_precision": "day",
+                "summary": "PRIVATE raw claim", "page": 12, "source_document_sha256": DOC,
+                "source_urls": [f"https://example.org/{identity}"]}
+            db.execute("INSERT INTO pdf_intake_calendar_items VALUES(?,?,?,?,?,'launch',?,'day',?,NULL,?,?,NULL,?)",
+                (row["occurrence_id"], identity, DOC, 12, row["name"], row["raw_date"], row["start_date"],
+                    row["summary"], "c"*64, json.dumps(row)))
+        originals = db.execute("SELECT * FROM pdf_intake_calendar_items ORDER BY occurrence_id").fetchall()
+        core_schema = db.execute("SELECT sql FROM sqlite_master WHERE name='climate_events'").fetchone()
+    conditions = "The amendments are effective for annual reporting periods beginning on or after 1 January 2027, with early application permitted."
+    effective = _key_date_manifest(database, "effective", "effective_date", "2027-01-01", "1 January 2027", conditions)
+    submission = _key_date_manifest(database, "submission", "submission", "2027-04-15", "15 April 2027",
+        "The portal opens by 30 March 2027 for organizations to submit metadata by 15 April 2027.")
+    conference = _manifest(database, kind="pdf_meeting", identity="conference", occurrence="conference-occ",
+        fields={"name": "Climate conference", "event_type": "conference", "start_date": "2027-06-10",
+            "end_date": "2027-06-12", "date_precision": "day"}, body="Climate conference\n10–12 June 2027")
+    before = public_revision(database)
+    staged = _ingest(database, tmp_path, [effective, submission, conference])
+    assert staged["status"] == "staged" and public_revision(database) == before
+    reader = _reader(database, tmp_path)
+    assert reader.pdf_calendar_items_all() == []
+    receipts = [_review(database, tmp_path, row["candidate_sha256"]) for row in staged["results"]]
+    approval = {"lifecycle_root": tmp_path/"runs", "queue_dir": tmp_path/"queue", "backup_dir": tmp_path/"backups", "apply": True}
+    assert approve_owner_check(database, receipts, **approval)["status"] == "approved"
+    repeat = approve_owner_check(database, receipts, **approval)
+    assert repeat["backup_path"] is None and all(row["status"] == "no-op" for row in repeat["results"])
+    assert public_revision(database) != before
+    expected = ["effective-occ", "submission-occ", "conference-occ"]
+
+    def assert_records(records):
+        assert [row["occurrence_id"] for row in records] == expected
+        first, second, third = records
+        assert first["kind"] == first["event_type"] == "effective_date"
+        assert first["raw_date"] == conditions and first["start_date"] == "2027-01-01"
+        assert first.get("deadline_date") is None and first.get("organizer") is None
+        assert second["kind"] == second["event_type"] == "deadline" and second["deadline_type"] == "submission"
+        assert second.get("start_date") is None and second["deadline_date"] == "2027-04-15"
+        assert third["event_type"] == "conference" and "PRIVATE" not in json.dumps(records)
+        assert first["source_urls"] == ["https://example.org/effective"]
+
+    def assert_reader(current):
+        assert_records(current.pdf_calendar_items_all())
+        assert_records(current.pdf_report(DOC)["calendar_items"])
+        assert_records(current.meetings_all(base_date="2027-01-01"))
+        assert current.pdf_calendar_items(query="submission deadline")["items"][0]["occurrence_id"] == "submission-occ"
+        assert current.meetings(base_date="2027-01-02", query="effective date")["items"] == []
+        assert [row["occurrence_id"] for row in current.meetings(base_date="2027-04-16")["items"]] == ["conference-occ"]
+
+    assert_reader(reader)
+    with reader.public_snapshot():
+        assert_reader(reader)
+        assert [value for kind, value in reader.pdf_report_module_catalog(DOC) if kind == "calendar"] == expected
+    root = tmp_path/"static"
+    (root/"wiki").mkdir(parents=True)
+    export_public_snapshot(database, root/"wiki/public-registry.json")
+    assert_reader(RegistryReader.from_public_export(root))
+    with display_snapshot(reader) as stored:
+        assert_records(stored.pdf_calendar(page=1, page_size=20)["items"])
+        assert_records(stored.report(DOC, pdf=True)["calendar_items"])
+        assert stored.meetings(page=1, page_size=20, base_date="2027-01-01", query="submission deadline")["items"][0]["occurrence_id"] == "submission-occ"
+    first, second, _ = reader.pdf_calendar_items_all()
+    pages = public_wiki_pages(database)
+    markdown = pages["registry-meetings.md"]
+    for item, line in [(first, "Effective date: 2027-01-01"), (second, "Submission deadline: 2027-04-15")]:
+        assert line in markdown and item["raw_date"] in markdown
+        assert _event_date_evidence(item, {"excerpt": markdown}) == ([], [])
+        assert len(rows := _key_date_rows(item)) == 1 and line.split(":")[0] in rows[0][1]
+    knowledge = _rendered_owner_knowledge_base(tmp_path, pages)
+    assert any("Effective date: 2027-01-01" in chunk.text for chunk in knowledge.chunks)
+    assert any("Submission deadline: 2027-04-15" in chunk.text for chunk in knowledge.chunks)
+    response = AgenticWikiResponder(tmp_path/"rendered-wiki", tmp_path/"empty-sources")
+    response.client = None
+    response.chat_evidence.reader_factory = lambda: reader
+    for date_type, item, date, previous_day, next_day in (
+            ("effective dates", first, "2027-01-01", "2026-12-31", "2027-01-02"),
+            ("submission deadlines", second, "2027-04-15", "2027-04-14", "2027-04-16")):
+        for question, day, visible in ((f"Show upcoming {date_type}", previous_day, True),
+                (f"Show upcoming {date_type}", date, True),
+                (f"Show upcoming {date_type}", next_day, False), (f"Show {date_type}", next_day, True)):
+            turn = EvidenceTurn(response.chat_evidence, question, None, [])
+            turn.now = datetime.fromisoformat(day + "T12:00:00").replace(tzinfo=timezone.utc)
+            evidence = turn.search_knowledge(question)
+            if not visible:
+                assert evidence == []
+                continue
+            entry, = evidence
+            assert entry["source"]["date"] == date and entry["source"]["date_kind"] == "event_date"
+            assert entry["source"]["event_type"] == item["event_type"]
+            assert entry["source"]["source_urls"] == item["source_urls"] and item["raw_date"] in entry["text"]
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT * FROM pdf_intake_calendar_items ORDER BY occurrence_id").fetchall() == originals
+        assert db.execute("SELECT sql FROM sqlite_master WHERE name='climate_events'").fetchone() == core_schema
+
+
+@pytest.mark.parametrize("change", ["native_meeting", "different_url", "unrelated_context", "missing_action", "range", "missing_conditions"])
+def test_pdf_effective_date_rejects_unbound_or_nonpoint_evidence(tmp_path, change):
+    from climate_registry.owner_checks import validate_observation
+
+    database = _database(tmp_path)
+    _pdf_pair(database)
+    quote = "1–2 January 2027" if change == "range" else "1 January 2027"
+    text = f"Officially effective from {quote}."
+    entry = _key_date_manifest(database, "target", "effective_date", "2027-01-01", quote, text)["observations"][0]
+    target = entry["target"]
+    if change == "native_meeting":
+        target["entity_kind"] = "meeting"
+    elif change == "different_url":
+        entry["capture"]["requested_url"] = "https://example.org/other"
+    elif change == "unrelated_context":
+        entry["field_evidence"]["start_date"]["record_context"] = entry["public_fields"]["name"]
+    elif change == "missing_action":
+        entry["field_evidence"]["event_type"]["excerpt"] = "Officially"
+    elif change == "missing_conditions":
+        entry["public_fields"].pop("raw_date")
+        entry["field_evidence"].pop("raw_date")
+    with pytest.raises(ValueError):
+        validate_observation(target, entry)
+
+
+@pytest.mark.parametrize("change", ["native_meeting", "missing_cutoff"])
+def test_pdf_submission_deadline_requires_pdf_scope_and_cutoff(tmp_path, change):
+    from climate_registry.owner_checks import validate_observation
+
+    database = _database(tmp_path)
+    _pdf_pair(database)
+    wording = "Submit information by 30 March 2027." if change == "native_meeting" else "Submitters may start to submit on 30 March 2027."
+    entry = _key_date_manifest(database, "target", "submission", "2027-03-30", "30 March 2027", wording)["observations"][0]
+    if change == "native_meeting":
+        entry["target"]["entity_kind"] = "meeting"
+    with pytest.raises(ValueError):
+        validate_observation(entry["target"], entry)
+
+
+@pytest.mark.parametrize("label,date,quote,conditions,leading,trailing", [
+    ("effective_date", "2027-01-01", "1 January 2027", "The draft standard is not effective on 1 January 2027.", "", ""),
+    ("effective_date", "2027-01-01", "1 January 2027",
+        "The board meets on 1 January 2027 and the final standard becomes effective on 1 February 2027.", "", ""),
+    ("effective_date", "2027-01-01", "1 January 2027",
+        "The transitional rule is effective from 1 January 2027 through 31 December 2027.", "", ""),
+    ("effective_date", "2027-01-01", "1 January 2027", "The rule becomes effective on 1 January 2027",
+        "", "\nthrough 31 December 2027."),
+    ("submission", "2027-03-30", "30 March 2027",
+        "The portal opens by 30 March 2027 for organizations to submit metadata by 15 April 2027.", "", ""),
+    ("submission", "2027-03-30", "30 March 2027",
+        "Organizations must not submit metadata by 30 March 2027.", "", ""),
+    ("submission", "2027-03-30", "30 March 2027", "No organization is required to submit by 30 March 2027.", "", ""),
+    ("submission", "2027-03-30", "30 March 2027",
+        "submit metadata by 30 March 2027.", "Organizations must not normally\n", ""),
+    ("submission", "2027-03-30", "30 March 2027",
+        "Organizations submit metadata by 15 April 2027 but the portal opens by 30 March 2027.", "", ""),
+])
+def test_pdf_key_date_from_wrong_action_cannot_be_staged(tmp_path, label, date, quote, conditions, leading, trailing):
+    from climate_registry.errors import RegistryInputError
+    from climate_registry.publication import public_revision
+
+    database = _database(tmp_path)
+    _pdf_pair(database)
+    manifest = _key_date_manifest(database, "target", label, date, quote, conditions)
+    if leading or trailing:
+        entry = manifest["observations"][0]
+        _replace_owner_capture(entry, entry["public_fields"]["name"] + "\n" + leading + conditions + trailing)
+    before = public_revision(database)
+    with pytest.raises(RegistryInputError, match="affirmative effective or submission deadline action"):
+        _ingest(database, tmp_path, manifest)
+    assert public_revision(database) == before and _reader(database, tmp_path).pdf_calendar_items_all() == []
+    assert not list((tmp_path/"backups").glob("*"))
+
+
+@pytest.mark.parametrize("clause,leading,trailing", [
+    ("The guidance is effective on 1 January 2027.",
+        "The amendments are effective on 1 January 2028.\n\nSeparate climate disclosure guidance\n", ""),
+    ("The amendments are effective on 1 January 2027.",
+        "The amendments are effective on 1 January 2028.\n\nSeparate amendments to another standard\n", ""),
+    ("The amendments are effective on 1 January 2027.",
+        "The amendments are effective on 1 January 2028.\n\n", ""),
+    ("The early application guidance for Amendments to Greenhouse Gas Emissions Disclosures is effective on 1 January 2027.", "", ""),
+    ("If adopted, the amendments take effect on 1 January 2027.", "", ""),
+    ("The amendments take effect on 1 January 2027.", "If adopted,\n", ""),
+    ("The amendments are effective on 1 January 2027 only if the proposal is approved.", "", ""),
+    ("The amendments are effective on 1 January 2027 contingent upon final regulatory approval.", "", ""),
+    ("The amendments are effective on 1 January 2027", "",
+        "\nonly for entities that elect early application. All other entities apply them from 1 January 2028."),
+    ("The amendments are effective on 1 January 2027.", "",
+        "\nOnly for entities that elect early application."),
+    ("The amendments are effective on 1 January 2027.", "",
+        "\nFor entities that elect early application."),
+    ("The amendments are effective on 1 January 2027.", "",
+        "\nThis date is subject to final regulatory approval."),
+    ("The amendments are effective on 1 January 2027.", "",
+        "\nThis date applies only to entities that elect early application."),
+])
+def test_pdf_effective_date_requires_its_own_subject_and_full_source_clause(tmp_path, clause, leading, trailing):
+    database = _database(tmp_path)
+    name = "Amendments to Greenhouse Gas Emissions Disclosures"
+    _pdf_pair(database, target_extra={"name": name})
+    manifest = _key_date_manifest(database, "target", "effective_date", "2027-01-01", "1 January 2027", clause)
+    entry = manifest["observations"][0]
+    _replace_owner_capture(entry, f"{name}\n{leading}{clause}{trailing}")
+    if "take effect" in clause:
+        entry["field_evidence"]["event_type"]["excerpt"] = "take effect"
+    with pytest.raises(RegistryInputError, match="affirmative effective or submission deadline action for the same matter"):
+        _ingest(database, tmp_path, manifest)
+    assert _reader(database, tmp_path).pdf_calendar_items_all() == []
+
+
+def test_pdf_submission_deadline_uses_the_matching_object_and_explicit_host(tmp_path):
+    database = _database(tmp_path)
+    name = "Adaptation indicator metadata"
+    _pdf_pair(database, target_extra={"name": name})
+    clause = "Organizations may submit questions by 30 March 2027, but must submit metadata by 15 April 2027."
+    wrong_matter = _key_date_manifest(database, "target", "submission", "2027-03-30", "30 March 2027", clause)
+    with pytest.raises(RegistryInputError, match="affirmative effective or submission deadline action for the same matter"):
+        _ingest(database, tmp_path, wrong_matter)
+    manifest = _key_date_manifest(database, "target", "submission", "2027-04-15", "15 April 2027", clause)
+    entry = manifest["observations"][0]
+    entry["public_fields"]["organizer"] = "Climate Data Office"
+    role = f"The {name} submission is hosted by Climate Data Office"
+    for excerpt, context in (
+            ("Published by Climate Data Office.", "Published by Climate Data Office."),
+            ("Climate Data Office hosts a different submission.", "Climate Data Office hosts a different submission."),
+            (role, role + " only if the board approves the request."),
+            (role, role + ".\nThe hosting arrangement is conditional on board approval."),
+            (role + ".", role + ".\nThe hosting arrangement is conditional on board approval."),
+            (role + ".", role + ".\nThis appointment is subject to board approval.")):
+        entry["field_evidence"]["organizer"] = {"value": "Climate Data Office", "excerpt": excerpt, "record_context": context}
+        _replace_owner_capture(entry, f"{name}\n{context}\n{clause}")
+        with pytest.raises(RegistryInputError, match="organizer must be explicitly identified"):
+            _ingest(database, tmp_path, manifest)
+    reader = _reader(database, tmp_path)
+    assert reader.pdf_calendar_items_all() == []
+    role += "."
+    entry["field_evidence"]["organizer"].update(excerpt=role, record_context=role)
+    _replace_owner_capture(entry, f"{name}\n{role}\n{clause}")
+    staged = _ingest(database, tmp_path, manifest)
+    assert reader.pdf_calendar_items_all() == []
+    receipt = _review(database, tmp_path, staged["candidate_sha256"])
+    approval = approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs", queue_dir=tmp_path/"queue",
+        backup_dir=tmp_path/"backups", apply=True)
+    assert approval["status"] == "approved"
+    published, = reader.pdf_calendar_items_all()
+    assert published["deadline_date"] == "2027-04-15"
+    assert published["organizer"] == "Climate Data Office"
+
+
+def test_pdf_submission_object_cannot_inherit_a_different_sections_title(tmp_path):
+    database = _database(tmp_path)
+    name = "Adaptation indicator metadata"
+    _pdf_pair(database, target_extra={"name": name})
+    wrong = "Organizations may submit metadata by 30 March 2027."
+    other = "Organizations must submit adaptation indicator metadata by 15 April 2027."
+    manifest = _key_date_manifest(database, "target", "submission", "2027-03-30", "30 March 2027", wrong)
+    entry = manifest["observations"][0]
+    for boundary in ("\n", "\n\n"):
+        _replace_owner_capture(entry, f"{name}\n{other}{boundary}Emissions inventory\n{wrong}")
+        with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+            _ingest(database, tmp_path, manifest)
+    assert _reader(database, tmp_path).pdf_calendar_items_all() == []
+
+
+def test_pdf_submission_date_separates_feedback_from_the_required_material(tmp_path):
+    database = _database(tmp_path)
+    name = "Adaptation indicator metadata"
+    _pdf_pair(database, target_extra={"name": name})
+    comments = "Organizations may submit comments on adaptation indicator metadata by 30 March 2027."
+    forms = "Organizations must submit adaptation indicator metadata by 15 April 2027."
+    body = f"{name}\n{comments}\n{forms}"
+    wrong = _key_date_manifest(database, "target", "submission", "2027-03-30", "30 March 2027", comments)
+    _replace_owner_capture(wrong["observations"][0], body)
+    with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+        _ingest(database, tmp_path, wrong)
+    correct = _key_date_manifest(database, "target", "submission", "2027-04-15", "15 April 2027", forms)
+    _replace_owner_capture(correct["observations"][0], body)
+    result = _ingest(database, tmp_path, correct)
+    receipt = _review(database, tmp_path, result["candidate_sha256"])
+    approval = approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs", queue_dir=tmp_path/"queue",
+        backup_dir=tmp_path/"backups", apply=True)
+    assert approval["status"] == "approved"
+    record, = _reader(database, tmp_path).pdf_calendar_items_all()
+    assert record["deadline_date"] == "2027-04-15"
+
+
+@pytest.mark.parametrize("name,quote,date,paragraph", [
+    ("methodologies relevant to the Belém Adaptation Indicators", "30 March 2027", "2027-03-30", 18),
+    ("voluntarily testing and using the Belém Adaptation", "31 August\n2027", "2027-08-31", 4),
+])
+def test_pdf_submission_object_after_date_uses_the_correct_unfccc_paragraph(tmp_path, name, quote, date, paragraph):
+    from climate_registry.publication import public_wiki_pages
+
+    # Official CMA8 decision paragraphs 4 and 18 in their archived rendered form.
+    clauses = {
+        4: ("4. Invites Parties to submit via the submission portal3 on a rolling basis until 31 August\n"
+            "2027 information on their experience of voluntarily testing and using the Belém Adaptation\n"
+            "Indicators, including any challenges, gaps and needs;"),
+        18: ("18. Recalls paragraph 25 of decision 12/CMA.7 and invites international organizations\n"
+            "and agencies to submit via the submission portal by 30 March 2027 information on metadata\n"
+            "and methodologies relevant to the Belém Adaptation Indicators;"),
+    }
+    body = "\n\n".join(clauses.values())
+    url = "https://unfccc.int/sites/default/files/resource/CMA8_9a_GGA_AUV.pdf"
+    database = _database(tmp_path)
+    _pdf_pair(database, target_extra={"name": name, "source_urls": [url]})
+    manifest = _key_date_manifest(database, "target", "submission", date, quote, clauses[paragraph], name=name)
+    entry = manifest["observations"][0]
+    _replace_owner_capture(entry, body)
+    if paragraph == 18:
+        broad_name = "Belém Adaptation Indicators"
+        ambiguous = _key_date_manifest(database, "target", "submission", date, quote, clauses[paragraph], name=broad_name)
+        ambiguous_entry = ambiguous["observations"][0]
+        _replace_owner_capture(ambiguous_entry, body)
+        with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+            _ingest(database, tmp_path, ambiguous)
+        # A capture from the final source cannot be written against a different requested URL.
+        wrong_url = deepcopy(manifest)
+        wrong_url["observations"][0]["capture"]["requested_url"] = "https://example.org/old-draft"
+        with pytest.raises(RegistryInputError, match="capture requested URL differs from observation"):
+            _ingest(database, tmp_path, wrong_url)
+    result = _ingest(database, tmp_path, manifest)
+    reader = _reader(database, tmp_path)
+    assert reader.pdf_calendar_items_all() == []
+    receipt = _review(database, tmp_path, result["candidate_sha256"])
+    approval = approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs", queue_dir=tmp_path/"queue",
+        backup_dir=tmp_path/"backups", apply=True)
+    assert approval["status"] == "approved"
+    published, = reader.pdf_calendar_items_all()
+    assert published["deadline_date"] == date and published["name"] == name
+    assert published["raw_date"] == clauses[paragraph] and published["source_urls"] == [url]
+    assert published.get("organizer") is None
+    assert clauses[paragraph] in public_wiki_pages(database)["registry-meetings.md"]
+
+
+def test_pdf_effective_date_keeps_a_literal_cross_line_condition(tmp_path):
+    database = _database(tmp_path)
+    name = "Amendments to Greenhouse Gas Emissions Disclosures"
+    _pdf_pair(database, target_extra={"name": name})
+    clause = f"{name} are effective on 1 January 2027,\nwith early application permitted."
+    manifest = _key_date_manifest(database, "target", "effective_date", "2027-01-01", "1 January 2027", clause)
+    result = _ingest(database, tmp_path, manifest)
+    receipt = _review(database, tmp_path, result["candidate_sha256"])
+    approval = approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs", queue_dir=tmp_path/"queue",
+        backup_dir=tmp_path/"backups", apply=True)
+    assert approval["status"] == "approved"
+    published, = _reader(database, tmp_path).pdf_calendar_items_all()
+    assert published["raw_date"] == clause
+
+
+def test_pdf_effective_date_keeps_early_adopter_scope_and_rejects_superseded_date(tmp_path):
+    database = _database(tmp_path)
+    name = "Amendments to Greenhouse Gas Emissions Disclosures"
+    _pdf_pair(database, target_extra={"name": name})
+    original = f"{name} are effective on 1 January 2027."
+    scope = ("Early adopters are the only entities eligible to apply the amendments on that date. "
+        "All other entities must apply them from 1 January 2028.")
+    moved = "The board has since moved the effective date to 1 January 2028."
+    for excerpt, body in ((original, f"{original}\n{scope}"), (original.rstrip("."), f"{original}\n{scope}"),
+            (original, f"{original}\n{moved}"), (f"{original}\n{moved}", f"{original}\n{moved}")):
+        manifest = _key_date_manifest(database, "target", "effective_date", "2027-01-01", "1 January 2027", excerpt)
+        _replace_owner_capture(manifest["observations"][0], body)
+        with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+            _ingest(database, tmp_path, manifest)
+    full = f"{original}\n{scope}"
+    manifest = _key_date_manifest(database, "target", "effective_date", "2027-01-01", "1 January 2027", full)
+    result = _ingest(database, tmp_path, manifest)
+    receipt = _review(database, tmp_path, result["candidate_sha256"])
+    approval = approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs", queue_dir=tmp_path/"queue",
+        backup_dir=tmp_path/"backups", apply=True)
+    assert approval["status"] == "approved"
+    record, = _reader(database, tmp_path).pdf_calendar_items_all()
+    assert record["start_date"] == "2027-01-01" and record["raw_date"] == full
+
+
+@pytest.mark.parametrize("label,old_date,old_literal,new_date,new_literal,original,correction,correction_first", [
+    ("submission", "2027-03-30", "30 March 2027", "2027-04-15", "15 April 2027",
+        "Organizations must submit adaptation indicator metadata by 30 March 2027.",
+        "The deadline has been extended to 15 April 2027.", False),
+    ("submission", "2027-03-30", "30 March 2027", "2027-04-15", "15 April 2027",
+        "Organizations must submit adaptation indicator metadata by 30 March 2027.",
+        "The submission deadline for adaptation indicator metadata has been extended to 15 April 2027.", False),
+    ("submission", "2027-03-30", "30 March 2027", "2027-04-15", "15 April 2027",
+        "Organizations must submit adaptation indicator metadata by 30 March 2027.",
+        "The submission deadline for adaptation indicator metadata has been extended from 30 March 2027 to 15 April 2027.", False),
+    ("submission", "2027-03-30", "30 March 2027", "2027-04-15", "15 April 2027",
+        "Organizations must submit adaptation indicator metadata by 30 March 2027.",
+        "The submission deadline for adaptation indicator metadata has been extended until 15 April 2027.", False),
+    ("submission", "2027-03-30", "30 March 2027", "2027-04-15", "15 April 2027",
+        "Organizations must submit adaptation indicator metadata by 30 March 2027.",
+        "The submission deadline for adaptation indicator metadata has been extended to 15 April 2027.", True),
+    ("effective_date", "2027-01-01", "1 January 2027", "2028-01-01", "1 January 2028",
+        "Amendments to Greenhouse Gas Emissions Disclosures are effective on 1 January 2027.",
+        "The effective date is now 1 January 2028, with early application permitted.", False),
+    ("effective_date", "2027-01-01", "1 January 2027", "2028-01-01", "1 January 2028",
+        "Amendments to Greenhouse Gas Emissions Disclosures are effective on 1 January 2027.",
+        "The effective date has been deferred from 1 January 2027 to 1 January 2028.", False),
+])
+def test_pdf_key_date_uses_the_corrected_value_and_continuous_evidence(
+        tmp_path, label, old_date, old_literal, new_date, new_literal, original, correction, correction_first):
+    database = _database(tmp_path)
+    _pdf_pair(database)
+    full = f"{correction}\n{original}" if correction_first else f"{original}\n{correction}"
+    for excerpt in (original, full):
+        manifest = _key_date_manifest(database, "target", label, old_date, old_literal, excerpt)
+        entry = manifest["observations"][0]
+        _replace_owner_capture(entry, f"{entry['public_fields']['name']}\n{full}")
+        with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+            _ingest(database, tmp_path, manifest)
+    standalone = _key_date_manifest(database, "target", label, new_date, new_literal, correction)
+    entry = standalone["observations"][0]
+    _replace_owner_capture(entry, f"{entry['public_fields']['name']}\n{full}")
+    with pytest.raises(RegistryInputError):
+        _ingest(database, tmp_path, standalone)
+    manifest = _key_date_manifest(database, "target", label, new_date, new_literal, full)
+    result = _ingest(database, tmp_path, manifest)
+    reader = _reader(database, tmp_path)
+    assert reader.pdf_calendar_items_all() == []
+    receipt = _review(database, tmp_path, result["candidate_sha256"])
+    approval = approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs", queue_dir=tmp_path/"queue",
+        backup_dir=tmp_path/"backups", apply=True)
+    assert approval["status"] == "approved"
+    record, = reader.pdf_calendar_items_all()
+    assert record["raw_date"] == full
+    assert (record.get("deadline_date") or record["start_date"]) == new_date
+
+
+def test_pdf_submission_correction_preserves_the_published_version_until_approved(tmp_path):
+    from datetime import datetime, timezone
+    from agentic_wiki import AgenticWikiResponder
+    from agentic_wiki.chat_evidence import EvidenceTurn
+
+    database = _database(tmp_path)
+    _pdf_pair(database)
+    original = "Organizations must submit adaptation indicator metadata by 30 March 2027."
+    other = "The submission deadline for emissions data has been extended to 9 April 2027."
+    initial = _key_date_manifest(database, "target", "submission", "2027-03-30", "30 March 2027", original)
+    entry = initial["observations"][0]
+    _replace_owner_capture(entry, f"{entry['public_fields']['name']}\n{other}\n{original}\n{other}")
+    approval = {"lifecycle_root": tmp_path/"runs", "queue_dir": tmp_path/"queue",
+        "backup_dir": tmp_path/"backups", "apply": True}
+    wrong = _key_date_manifest(database, "target", "submission", "2027-04-09", "9 April 2027", f"{original}\n{other}")
+    with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+        _ingest(database, tmp_path, wrong)
+    staged = _ingest(database, tmp_path, initial)
+    first_page = _reader(database, tmp_path)
+    assert first_page.pdf_calendar_items_all() == []
+    assert approve_owner_check(database, _review(database, tmp_path, staged["candidate_sha256"]), **approval)[
+        "status"] == "approved"
+
+    prior = "The deadline has been extended to 15 April 2027."
+    latest = "The submission deadline for adaptation indicator metadata is now 20 April 2027."
+    full = f"{original}\n{prior}\n{latest}"
+    outdated = _key_date_manifest(database, "target", "submission", "2027-04-15", "15 April 2027", full)
+    with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+        _ingest(database, tmp_path, outdated)
+    corrected = _key_date_manifest(database, "target", "submission", "2027-04-20", "20 April 2027", full)
+    corrected["checked_at"] = "2026-10-15T23:02:00Z"
+    corrected["observations"][0]["capture"]["captured_at"] = "2026-10-15T23:01:00Z"
+    staged = _ingest(database, tmp_path, corrected)
+    assert first_page.pdf_calendar_items_all()[0]["deadline_date"] == "2027-03-30"
+    assert "Submission deadline: 2027-03-30" in public_wiki_pages(database)["registry-meetings.md"]
+    receipt = _review(database, tmp_path, staged["candidate_sha256"])
+    receipt["reviewed_at"] = "2026-10-15T23:03:00Z"
+    assert approve_owner_check(database, receipt, **approval)["status"] == "approved"
+    assert first_page.pdf_calendar_items_all()[0]["deadline_date"] == "2027-04-20"
+    assert first_page.pdf_report(DOC)["calendar_items"][0]["raw_date"] == full
+    pages = public_wiki_pages(database)
+    assert "Submission deadline: 2027-04-20" in pages["registry-meetings.md"]
+    assert full in pages["registry-meetings.md"]
+    _rendered_owner_knowledge_base(tmp_path, pages)
+    response = AgenticWikiResponder(tmp_path/"rendered-wiki", tmp_path/"empty-sources")
+    response.client = None
+    response.chat_evidence.reader_factory = lambda: first_page
+    question = "Show upcoming submission deadlines"
+    turn = EvidenceTurn(response.chat_evidence, question, None, [])
+    turn.now = datetime(2027, 4, 16, 12, tzinfo=timezone.utc)
+    evidence, = turn.search_knowledge(question)
+    assert evidence["source"]["date"] == "2027-04-20" and full in evidence["text"]
+
+
+def test_pdf_submission_correction_with_a_conflicting_prior_date_needs_review(tmp_path):
+    database = _database(tmp_path)
+    _pdf_pair(database)
+    original = "Organizations must submit adaptation indicator metadata by 30 March 2027."
+    correction = ("The submission deadline for adaptation indicator metadata "
+        "has been extended from 10 March 2027 to 15 April 2027.")
+    full = f"{correction}\n{original}"
+    for date, literal, excerpt in (("2027-03-30", "30 March 2027", original),
+            ("2027-04-15", "15 April 2027", full)):
+        manifest = _key_date_manifest(database, "target", "submission", date, literal, excerpt)
+        entry = manifest["observations"][0]
+        _replace_owner_capture(entry, f"{entry['public_fields']['name']}\n{full}")
+        with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+            _ingest(database, tmp_path, manifest)
+    assert _reader(database, tmp_path).pdf_calendar_items_all() == []
+
+
+@pytest.mark.parametrize("correction_first", [False, True])
+@pytest.mark.parametrize("instructions", [
+    "The reporting template is available in the submission portal.",
+    "The submission portal for adaptation indicator metadata opens on 1 March 2027.",
+    "The portal for organizations to submit adaptation indicator metadata opens by 1 March 2027.",
+])
+def test_pdf_submission_correction_can_span_portal_instructions_in_the_same_paragraph(
+        tmp_path, correction_first, instructions):
+    database = _database(tmp_path)
+    name = "Adaptation indicator metadata"
+    _pdf_pair(database, target_extra={"name": name})
+    old = "Organizations must submit adaptation indicator metadata by 30 March 2027."
+    correction = ("The submission deadline for adaptation indicator metadata "
+        "has been extended from 30 March 2027 to 15 April 2027.")
+    clauses = (correction, instructions, old) if correction_first else (old, instructions, correction)
+    wording = "\n".join(clauses)
+    body = f"{name}\n{wording}"
+    outdated = _key_date_manifest(database, "target", "submission", "2027-03-30", "30 March 2027", old)
+    _replace_owner_capture(outdated["observations"][0], body)
+    with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+        _ingest(database, tmp_path, outdated)
+    if "1 March 2027" in instructions:
+        opening = _key_date_manifest(database, "target", "submission", "2027-03-01", "1 March 2027", wording)
+        with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+            _ingest(database, tmp_path, opening)
+    corrected = _key_date_manifest(database, "target", "submission", "2027-04-15", "15 April 2027", wording)
+    result = _ingest(database, tmp_path, corrected)
+    reader = _reader(database, tmp_path)
+    assert reader.pdf_calendar_items_all() == []
+    receipt = _review(database, tmp_path, result["candidate_sha256"])
+    approval = approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs", queue_dir=tmp_path/"queue",
+        backup_dir=tmp_path/"backups", apply=True)
+    assert approval["status"] == "approved"
+    row, = reader.pdf_calendar_items_all()
+    assert row["deadline_date"] == "2027-04-15" and row["raw_date"] == wording
+
+
+@pytest.mark.parametrize("intervening,corrected_matter", [
+    ("The reporting template is in the submission portal.", "emissions inventory data"),
+    ("The reporting template is in the submission portal.\n\n", "adaptation indicator metadata"),
+    ("Other organizations must submit emissions inventory data by 30 March 2027.", "adaptation indicator metadata"),
+    ("The reporting template is in the submission portal.\n2. Additional instructions", "adaptation indicator metadata"),
+])
+def test_pdf_submission_correction_cannot_bridge_another_matter_or_section(tmp_path, intervening, corrected_matter):
+    database = _database(tmp_path)
+    name = "Adaptation indicator metadata"
+    _pdf_pair(database, target_extra={"name": name})
+    original = "Organizations must submit adaptation indicator metadata by 30 March 2027."
+    correction = f"The submission deadline for {corrected_matter} has been extended from 30 March 2027 to 15 April 2027."
+    wording = f"{original}\n{intervening}\n{correction}"
+    manifest = _key_date_manifest(database, "target", "submission", "2027-04-15", "15 April 2027", wording)
+    with pytest.raises(RegistryInputError, match="same matter with its full conditions"):
+        _ingest(database, tmp_path, manifest)
+    assert _reader(database, tmp_path).pdf_calendar_items_all() == []
+
+
+@pytest.mark.parametrize("name,literal,day,clause", [
+    ("submissions on workshops", "28 February 2027", "2027-02-28",
+        "Invites Parties to submit via the submission portal by 28 February 2027 further\n"
+        "submissions on workshops in response to the invitation in paragraph 30 of decision 12/CMA.7;"),
+    ("scope of the terms of reference for the review", "30 September\n2027", "2027-09-30",
+        "Invites Parties and observers to submit via the submission portal by 30 September\n"
+        "2027 views on the scope of the terms of reference for the review of the United Arab Emirates\n"
+        "Framework for Global Climate Resilience;"),
+])
+def test_pdf_submission_accepts_the_named_workshop_or_review_input(tmp_path, name, literal, day, clause):
+    database = _database(tmp_path)
+    _pdf_pair(database, target_extra={"name": name})
+    manifest = _key_date_manifest(database, "target", "submission", day, literal, clause, name=name)
+    staged = _ingest(database, tmp_path, manifest)
+    receipt = _review(database, tmp_path, staged["candidate_sha256"])
+    assert approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs", queue_dir=tmp_path/"queue",
+        backup_dir=tmp_path/"backups", apply=True)["status"] == "approved"
+    result, = _reader(database, tmp_path).pdf_calendar_items_all()
+    assert result["deadline_date"] == day and result["name"] == name and result["raw_date"] == clause
+
+
+def test_pdf_effective_date_links_the_exact_original_standard_version_and_checks_its_effective_column(tmp_path):
+    database = _database(tmp_path)
+    title = "Corporate Net-Zero Standard Version 2.0"
+    original = "https://example.org/consultation"
+    landing = "https://example.org/standards"
+    document = "https://files.example.org/final-v2.pdf"
+    _pdf_pair(database, target_extra={"name": title + " takes effect", "source_urls": [original]})
+    header = "                       Release          Effective"
+    row = " 2.0  Full revision    June 11,         February 1,\n      Final text       2026             2027"
+    source = f"{title}\n\fVERSION HISTORY\n{header}\n{row}\n"
+    body = f'<html><a href="{document}">{title}</a></html>'.encode()
+    candidate = _key_date_manifest(database, "target", "effective_date", "2027-02-01", row, row, name=title)
+    entry = candidate["observations"][0]
+    entry["capture"].update(requested_url=document, final_url=document)
+    _replace_owner_capture(entry, source)
+    entry["field_evidence"]["event_type"].update(excerpt="Effective", record_context=header)
+    entry["source_identity"] = {"kind": "official_version_link", "link_title": title,
+        "origin_capture": {"requested_url": original, "final_url": landing, "captured_at": "2026-10-15T22:58:00Z",
+            "status": 200, "history": [{"status": 301, "url": original, "location": landing}],
+            "bytes_base64": base64.b64encode(body).decode(), "sha256": hashlib.sha256(body).hexdigest()}}
+    tampered = deepcopy(candidate)
+    tampered["observations"][0]["capture"].update(requested_url=document + "?wrong", final_url=document + "?wrong")
+    with pytest.raises(RegistryInputError, match="does not link the named version"):
+        _ingest(database, tmp_path, tampered)
+    tampered = deepcopy(candidate)
+    change = tampered["observations"][0]
+    change["public_fields"]["start_date"] = change["field_evidence"]["start_date"]["value"] = "2026-06-11"
+    with pytest.raises(RegistryInputError, match="effective day in the approved version row"):
+        _ingest(database, tmp_path, tampered)
+    staged = _ingest(database, tmp_path, candidate)
+    assert _reader(database, tmp_path).pdf_calendar_items_all() == []
+    receipt = _review(database, tmp_path, staged["candidate_sha256"])
+    assert approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs", queue_dir=tmp_path/"queue",
+        backup_dir=tmp_path/"backups", apply=True)["status"] == "approved"
+    published, = _reader(database, tmp_path).pdf_calendar_items_all()
+    assert published["start_date"] == "2027-02-01"
+    assert published["source_urls"] == [document] and published["original_source_url"] == original
+
+
+def test_pdf_relative_cma_deadline_keeps_literal_date_and_public_derivation_distinct(tmp_path, monkeypatch):
+    import api_server
+    from fastapi.testclient import TestClient
+
+    database = _database(tmp_path)
+    name = "technical task force to submit to the secretariat its outputs"
+    original = "https://docs.unfccc.int/decision.pdf"
+    agenda = "https://unfccc.int/venues.pdf"
+    _pdf_pair(database, target_extra={"name": "GGA technical task force final outputs", "source_urls": [original]})
+    session = "the ninth session of the Conference of the Parties serving as the meeting of the Parties to the Paris Agreement"
+    quoted = "four weeks prior to " + session
+    clause = f"27. Also requests the {name} referred to in paragraph 26 above by no later than {quoted};"
+    schedule = (f"6. Accepts the offer of Ethiopia to host {session} in Addis Ababa "
+        "from Monday, 8 November, to Friday, 19 November 2027;")
+    agenda_body = schedule.encode()
+    candidate = _key_date_manifest(database, "target", "submission", "2027-10-11", quoted, clause, name=name)
+    entry = candidate["observations"][0]
+    entry["source_identity"] = {"kind": "relative_cma_deadline", "anchor_excerpt": schedule,
+        "anchor_capture": {"requested_url": agenda, "final_url": agenda, "captured_at": "2026-10-15T22:58:00Z",
+            "title": "Dates and venues of future sessions", "tool": "fixture-text", "text": schedule,
+            "bytes_base64": base64.b64encode(agenda_body).decode(), "sha256": hashlib.sha256(agenda_body).hexdigest()}}
+    wrong = deepcopy(candidate)
+    change = wrong["observations"][0]
+    change["public_fields"]["deadline_date"] = change["field_evidence"]["deadline_date"]["value"] = "2027-10-12"
+    with pytest.raises(RegistryInputError, match="exactly four weeks before"):
+        _ingest(database, tmp_path, wrong)
+    staged = _ingest(database, tmp_path, candidate)
+    receipt = _review(database, tmp_path, staged["candidate_sha256"])
+    assert approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs", queue_dir=tmp_path/"queue",
+        backup_dir=tmp_path/"backups", apply=True)["status"] == "approved"
+    reader = _reader(database, tmp_path)
+    published, = reader.pdf_calendar_items_all()
+    assert published["deadline_date"] == "2027-10-11" and published["raw_date"] == clause
+    assert published["deadline_derivation"] == {"anchor_date": "2027-11-08", "anchor_url": agenda, "weeks_before": 4}
+    wiki = public_wiki_pages(database)["registry-meetings.md"]
+    assert "Derived submission deadline: 2027-10-11" in wiki and agenda in wiki and clause in wiki
+    monkeypatch.setattr(api_server, "_registry_reader", lambda: reader)
+    client = TestClient(api_server.app)
+    url = f"/api/registry/pdf-intake/reports/{DOC}"
+    full = client.get(url)
+    page = client.get(url, params={"page": 1, "page_size": 5})
+    assert full.status_code == page.status_code == 200
+    paginated, = page.json()["calendar_items"]
+    assert paginated["deadline_date"] == published["deadline_date"] and paginated["raw_date"] == clause
+    assert paginated["deadline_derivation"] == full.json()["calendar_items"][0]["deadline_derivation"] == published["deadline_derivation"]
+    assert paginated["source_urls"] == [original]
+    if node := shutil.which("node"):
+        payload = tmp_path/"approved-pdf-page.json"
+        payload.write_text(page.text, encoding="utf-8")
+        script = Path(__file__).with_name("test_pdf_report_pagination.mjs")
+        subprocess.run([node, str(script), str(payload)], cwd=script.parent.parent, check=True)
+
+
 def _source_less_pdf_meeting_manifest(database, tmp_path, *, pdf_name="IAIS Annual Conference 2027",
         public_name="IAIS Annual Conference 2027"):
     _pdf_pair(database, target_extra={"source_urls": [], "name": pdf_name})
@@ -790,6 +1491,209 @@ def test_owner_repeated_month_evidence_refuses_missing_year_invalid_and_reversed
     assert not list((tmp_path/"backups").glob("*"))
 
 
+@pytest.mark.parametrize("excerpt,start,end", [
+    ("18.01.2027 - 22.01.2027", "2027-01-18", "2027-01-22"),
+    ("20 April to Friday, 23 April 2027", "2027-04-20", "2027-04-23"),
+    ("8 November, to Friday, 19 November 2027", "2027-11-08", "2027-11-19"),
+    ("May 19th to 21st 2027", "2027-05-19", "2027-05-21"),
+])
+def test_owner_source_intervals_keep_literal_bounds(tmp_path, excerpt, start, end):
+    from climate_registry.owner_checks import _dates
+    expected = {"start_date": start, "end_date": end, "date_precision": "day"}
+    assert _dates(excerpt) == expected
+    database = _database(tmp_path); _pdf_pair(database)
+    manifest = _manifest(database, kind="pdf_meeting", identity="target", occurrence="target-occ",
+        fields={"name": "Source conference", **expected}, body="Source conference\n" + excerpt)
+    for key in expected:
+        manifest["observations"][0]["field_evidence"][key]["excerpt"] = excerpt
+    original = deepcopy(manifest)
+    assert ingest_owner_check(database, manifest, queue_dir=tmp_path/"queue")["status"] == "dry_run"
+    assert manifest == original
+    shortened = deepcopy(manifest)
+    shortened["observations"][0]["public_fields"].pop("end_date")
+    shortened["observations"][0]["field_evidence"].pop("end_date")
+    with pytest.raises(RegistryInputError, match="retain the explicit source bounds"):
+        ingest_owner_check(database, shortened, queue_dir=tmp_path/"queue")
+    invented = deepcopy(manifest)
+    invented["observations"][0]["field_evidence"]["start_date"]["excerpt"] = "Not in the source"
+    with pytest.raises(RegistryInputError, match="literal record-specific capture"):
+        ingest_owner_check(database, invented, queue_dir=tmp_path/"queue")
+
+
+@pytest.mark.parametrize("excerpt", [
+    "01.04.2027 - 02.04.2027",  # Either order of day/month is possible.
+    "30.02.2027 - 31.02.2027",
+    "22.01.2027 - 18.01.2027",
+    "20 April to Thursday, 23 April 2027",
+    "24 April to Friday, 23 April 2027",
+    "32 November, to Friday, 19 November 2027",
+    "20 November, to Friday, 19 November 2027",
+    "8 November, to Thursday, 19 November 2027",
+    "20 April to Sunday, 23 May 2027",
+    "May 19st to 21st 2027",
+    "May 19th to 32nd 2027",
+    "May 21st to 19th 2027",
+])
+def test_owner_source_intervals_reject_ambiguous_or_invalid_literals(excerpt):
+    from climate_registry.owner_checks import _dates
+    with pytest.raises(ValueError, match="date"):
+        _dates(excerpt)
+
+
+@pytest.mark.parametrize("excerpt", [
+    "19–32 May 2027", "21–19 May 2027", "21 May – 19 May 2027", "November 2027 – October 2027",
+    "May 19th to 32 2027", "May 19st, 2027",
+])
+def test_owner_strict_parser_rejects_incomplete_reversed_and_invalid_ordinals(excerpt):
+    from climate_registry.owner_checks import _dates
+    with pytest.raises(ValueError, match="date"):
+        _dates(excerpt, strict=True)
+
+
+def test_owner_c35_full_official_clause_retains_scope_and_literal(tmp_path):
+    database = _database(tmp_path); _pdf_pair(database)
+    name = "thirtysecond session of the Conference of the Parties"
+    excerpt = "8 November, to Friday, 19 November 2027"
+    clause = ("6. Accepts with appreciation the offer of the Government of Ethiopia to host the "
+        "thirtysecond session of the Conference of the Parties, the twenty-second session of the Conference "
+        "of the Parties serving as the meeting of the Parties to the Kyoto Protocol and the ninth session "
+        "of the Conference of the Parties serving as the meeting of the Parties to the Paris Agreement "
+        "in Addis Ababa from Monday, 8 November, to Friday, 19 November 2027;")
+    fields = {"name": name, "start_date": "2027-11-08", "end_date": "2027-11-19", "date_precision": "day"}
+    manifest = _manifest(database, kind="pdf_meeting", identity="target", occurrence="target-occ", fields=fields, body=clause)
+    for key in ("start_date", "end_date", "date_precision"):
+        manifest["observations"][0]["field_evidence"][key]["excerpt"] = excerpt
+    assert ingest_owner_check(database, manifest, queue_dir=tmp_path/"queue")["status"] == "dry_run"
+    assert manifest["observations"][0]["field_evidence"]["start_date"]["excerpt"] == excerpt
+    assert "SB 67" not in clause
+
+
+@pytest.mark.parametrize("excerpt,start", [
+    ("18.01.2027 - 22.01.2027", "2027-01-18"),
+    ("20 April to Friday, 23 April 2027", "2027-04-20"),
+    ("8 November, to Friday, 19 November 2027", "2027-11-08"),
+    ("May 19th to 21st 2027", "2027-05-19"),
+])
+def test_owner_source_interval_is_not_an_article_publication_date(tmp_path, excerpt, start):
+    database = _database(tmp_path)
+    fields = {"title": "Climate risk findings", "summary": "Flood exposure increased in the study region.",
+        "publication_date": start}
+    manifest = _manifest(database, fields=fields,
+        body="Climate risk findings\nFlood exposure increased in the study region.\n" + excerpt)
+    manifest["observations"][0]["field_evidence"]["publication_date"]["excerpt"] = excerpt
+    with pytest.raises(RegistryInputError, match="public date exceeds explicit source precision"):
+        ingest_owner_check(database, manifest, queue_dir=tmp_path/"queue")
+
+
+@pytest.mark.parametrize("excerpt,start", [
+    ("18.01.2027 - 22.01.2027", "2027-01-18"),
+    ("20 April to Friday, 23 April 2027", "2027-04-20"),
+    ("8 November, to Friday, 19 November 2027", "2027-11-08"),
+    ("May 19th to 21st 2027", "2027-05-19"),
+])
+def test_owner_source_interval_is_not_a_single_deadline(tmp_path, excerpt, start):
+    database = _database(tmp_path); _pdf_pair(database)
+    fields = {"name": "Source consultation", "deadline_date": start, "date_precision": "day"}
+    manifest = _manifest(database, kind="pdf_meeting", identity="target", occurrence="target-occ",
+        fields=fields, body="Source consultation\n" + excerpt)
+    for key in ("deadline_date", "date_precision"):
+        manifest["observations"][0]["field_evidence"][key]["excerpt"] = excerpt
+    with pytest.raises(RegistryInputError, match="public date exceeds explicit source precision"):
+        ingest_owner_check(database, manifest, queue_dir=tmp_path/"queue")
+
+
+@pytest.mark.parametrize("excerpt,fields", [
+    ("19–32 May 2027", {"deadline_date": "2027-05-19", "date_precision": "day"}),
+    ("32 November, to Friday, 19 November 2027", {"deadline_date": "2027-11-19", "date_precision": "day"}),
+    ("20 November, to Friday, 19 November 2027", {"start_date": "2027-11-20", "end_date": "2027-11-19", "date_precision": "day"}),
+    ("21–19 May 2027", {"start_date": "2027-05-21", "end_date": "2027-05-19", "date_precision": "day"}),
+    ("21 May – 19 May 2027", {"start_date": "2027-05-21", "end_date": "2027-05-19", "date_precision": "day"}),
+    ("November 2027 – October 2027", {"start_date": "2027-11", "end_date": "2027-10", "date_precision": "month"}),
+])
+@pytest.mark.parametrize("apply", [False, True])
+def test_owner_meeting_rejects_invalid_source_interval(tmp_path, excerpt, fields, apply):
+    database = _database(tmp_path); _pdf_pair(database)
+    manifest = _manifest(database, kind="pdf_meeting", identity="target", occurrence="target-occ",
+        fields={"name": "Source conference", **fields}, body="Source conference\n" + excerpt)
+    for key in fields:
+        manifest["observations"][0]["field_evidence"][key]["excerpt"] = excerpt
+    before = hashlib.sha256(database.read_bytes()).hexdigest()
+    with pytest.raises(RegistryInputError, match="date interval"):
+        ingest_owner_check(database, manifest, queue_dir=tmp_path/"queue", backup_dir=tmp_path/"backups", apply=apply)
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
+    assert not list((tmp_path/"backups").glob("*"))
+
+
+@pytest.mark.parametrize("excerpt", ["19–32 May 2027", "May 19th to 32 2027", "May 19st, 2027"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_owner_full_article_rejects_invalid_date_literal(tmp_path, excerpt, apply):
+    database = _database(tmp_path)
+    fields = {"title": "Climate risk findings", "summary": "Flood exposure increased in the study region.",
+        "publication_date": "2027-05-19"}
+    manifest = _manifest(database, fields=fields,
+        body="Climate risk findings\nFlood exposure increased in the study region.\n" + excerpt)
+    manifest["observations"][0]["field_evidence"]["publication_date"]["excerpt"] = excerpt
+    before = hashlib.sha256(database.read_bytes()).hexdigest()
+    with pytest.raises(RegistryInputError, match="date"):
+        ingest_owner_check(database, manifest, queue_dir=tmp_path/"queue", backup_dir=tmp_path/"backups", apply=apply)
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
+    assert not list((tmp_path/"backups").glob("*"))
+
+
+@pytest.mark.parametrize("excerpt,start", [
+    ("18.01.2027 - 22.01.2027", "2027-01-18"),
+    ("20 April to Friday, 23 April 2027", "2027-04-20"),
+    ("8 November, to Friday, 19 November 2027", "2027-11-08"),
+    ("May 19th to 21st 2027", "2027-05-19"),
+])
+def test_owner_source_interval_is_not_a_content_publication_date(excerpt, start):
+    from climate_registry.article_dates import validate_content_date_evidence
+    article = {"canonical_url": "https://example.org/article"}
+    current = {"markdown_content": excerpt}
+    proof = {"content_version_id": "v1", "date_kind": "published", "source_url": article["canonical_url"],
+        "final_url": article["canonical_url"], "captured_at": "2026-12-03T00:00:00Z", "text": excerpt,
+        "date_precision": "day", "value": start}
+    with pytest.raises(ValueError, match="differs from literal source date"):
+        validate_content_date_evidence("publication_date", proof, article=article, current=current, version="v1")
+
+
+def test_legacy_approved_publication_range_remains_visible_and_repeatable(tmp_path, monkeypatch):
+    import climate_registry.owner_checks as owner
+    database = _database(tmp_path)
+    excerpt = "21–24 October 2026"
+    fields = {"title": "Climate risk findings", "summary": "Flood exposure increased in the study region.",
+        "publication_date": "2026-10-21"}
+    manifest = _manifest(database, fields=fields,
+        body="Climate risk findings\nFlood exposure increased in the study region.\n" + excerpt)
+    manifest["observations"][0]["field_evidence"]["publication_date"]["excerpt"] = excerpt
+    original_manifest, original_observation = owner.validate_manifest, owner.validate_observation
+    def legacy_manifest(*args, **kwargs):
+        kwargs["strict_ranges"] = False
+        return original_manifest(*args, **kwargs)
+    def legacy_observation(*args, **kwargs):
+        kwargs["strict_ranges"] = False
+        return original_observation(*args, **kwargs)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(owner, "validate_manifest", legacy_manifest)
+        legacy.setattr(owner, "validate_observation", legacy_observation)
+        staged = _ingest(database, tmp_path, manifest)
+        receipt = _review(database, tmp_path, staged["candidate_sha256"])
+    with pytest.raises(RegistryInputError, match="public date exceeds explicit source precision"):
+        approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs",
+            queue_dir=tmp_path/"queue", backup_dir=tmp_path/"backups", apply=True)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(owner, "validate_manifest", legacy_manifest)
+        legacy.setattr(owner, "validate_observation", legacy_observation)
+        assert approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs",
+            queue_dir=tmp_path/"queue", backup_dir=tmp_path/"backups", apply=True)["status"] == "approved"
+    assert _reader(database, tmp_path).article("good")["publication_date"] == "2026-10-21"
+    prepared = owner.prepare_owner_checks(database, [manifest], root=tmp_path/"runs")
+    assert len(prepared["invalid"]) == 1 and prepared["invalid"][0]["reason"].startswith("candidate_changed:")
+    assert _ingest(database, tmp_path, manifest)["status"] == "no-op"
+    assert approve_owner_check(database, receipt, lifecycle_root=tmp_path/"runs",
+        queue_dir=tmp_path/"queue", backup_dir=tmp_path/"backups", apply=True)["status"] == "no-op"
+
+
 @pytest.mark.parametrize(("excerpt", "start", "end"), [
     ("1 December 2027–31 January 2028", "2027-12-01", "2028-01-31"),
     ("27 October 2026 – 28 October 2026", "2026-10-27", "2026-10-28"),
@@ -998,6 +1902,160 @@ def test_owner_scope_does_not_normalize_excluded_time_or_fill_from_another_copy(
     for records in ([normalized, unrelated], [unrelated, normalized]):
         merged = merge_meeting_observations(records)
         assert len(merged) == 1 and not merged[0].get("location")
+
+
+@pytest.mark.parametrize("change", [
+    "bound", "bound_zone", "bound_raw_date", "missing_zone", "publication_as_raw_date", "raw_date_proof_outside_slot",
+    "no_marker", "missing_capture_bytes", "different_capture",
+    "different_final_url", "other_kind", "different_heading", "no_location",
+    "different_event_zone", "different_event_same_zone", "artificial_excerpt",
+    "other_section", "unbound_time",
+])
+def test_native_schedule_proposal_only_checks_structural_evidence(change):
+    from climate_registry.owner_checks import SCHEDULE_REVIEW_BASIS, validate_observation
+
+    url = "https://example.test/activity"
+    name = "Financing Adaptation Investment"
+    day, clock, place = "10 December 2027", "8:30 - 9:45", "Room 2"
+    announcement = "Our panel will explore financing adaptation investment."
+    heading = "Other Event" if change == "different_heading" else name
+    zone = " +03" if change in {"bound_zone", "missing_zone", "different_event_same_zone"} else ""
+    venue = f" | {place}" if change != "no_location" else ""
+    published = "10th of November 2027" if change == "publication_as_raw_date" else day
+    metadata = f"\n\nPublished on {published}" if change in {"publication_as_raw_date", "raw_date_proof_outside_slot"} else ""
+    body = f"# {heading}{metadata}\n\n{day} | {clock}{zone}{venue}"
+    if change == "other_section":
+        body += "\n\n## Related activities"
+    body += f"\n\n{announcement}"
+    context = body
+    if change == "different_heading":
+        body += f"\n\n{name}"
+    if change in {"different_event_zone", "different_event_same_zone", "unbound_time"}:
+        body += "\n\n## Related activities\n\nThe reception begins at 17:00 +03."
+    raw = body.encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    target = {"check_kind": "meetings", "entity_kind": "pdf_meeting" if change == "other_kind" else "meeting",
+        "source_url": url, "source_binding": {"source_url": url,
+            "content_sha256": "0" * 64 if change == "different_capture" else sha},
+        "fields": {"name": name, "start_date": "2027-12-10"}}
+    fields = {**target["fields"], "raw_time_text": "17:00" if change == "unbound_time" else clock,
+        "date_precision": "day", "event_type": "meeting", "status": "scheduled"}
+    if change != "no_location":
+        fields["location"] = place
+    quotes = {**fields, "start_date": day, "date_precision": day,
+        "event_type": "An invented statement" if change == "artificial_excerpt" else announcement, "status": announcement}
+    if change in {"bound_zone", "different_event_zone", "different_event_same_zone"}:
+        fields["event_timezone"] = "+03"
+        quotes["event_timezone"] = "+03" if change == "bound_zone" else "17:00 +03"
+    if change in {"bound_raw_date", "publication_as_raw_date", "raw_date_proof_outside_slot"}:
+        fields["raw_date"] = published
+        quotes["raw_date"] = f"Published on {published}" if change == "raw_date_proof_outside_slot" else published
+    entry = {"target": target, "capture": {"text": body, "title": name, "tool": "fixture",
+            "captured_at": "2027-12-01T00:00:00Z", "requested_url": url,
+            "final_url": f"{url}/other" if change == "different_final_url" else url,
+            "sha256": sha, "bytes_base64": base64.b64encode(b"modified" if change == "missing_capture_bytes" else raw).decode()},
+        "public_fields": fields, "field_evidence": {key: {"value": value, "excerpt": quotes[key],
+            "record_context": context} for key, value in fields.items()},
+        "access_status": "accessible", "excluded_fields": [],
+        "original_comparisons": {key: {"status": "supported"} for key in target["fields"]}}
+    if change != "no_marker":
+        entry["schedule_review"] = {"basis": SCHEDULE_REVIEW_BASIS, "reason": "Exact official activity section."}
+    if change in {"bound", "bound_zone", "bound_raw_date"}:
+        staged = validate_observation(target, entry)
+        assert staged["public_fields"] == fields
+        assert staged["verification_status"] == "unchecked" and staged["schedule_review_required"] is True
+    else:
+        with pytest.raises(ValueError, match="exact native event|captured bytes|exact source excerpt"):
+            validate_observation(target, entry)
+
+
+@pytest.mark.skipif(__import__('os').name == 'nt', reason='Existing native meeting fixture imports POSIX API management')
+@pytest.mark.parametrize(("announcement", "later_notice", "same_event", "schedule_supported"), [
+    ("Our panel will explore financing adaptation.", "## Related activities\n\nThe other workshop has been cancelled.",
+        "confirmed", "confirmed"),
+    ("Our panel will explore financing adaptation.", "This event has moved to June 11, 2027.",
+        "confirmed", "conflict"),
+    ("Our panel will explore financing adaptation.", "The event has moved to Room 3.",
+        "confirmed", "conflict"),
+    ("Our panel will explore financing adaptation.", "This event will no longer be taking place.",
+        "confirmed", "conflict"),
+    ("This event will showcase results of the earlier Financing Adaptation Investment session.", "",
+        "conflict", "unresolved"),
+    ("More details will be provided.", "", "unresolved", "unresolved"),
+])
+def test_native_schedule_needs_exact_independent_decisions(tmp_path, announcement, later_notice, same_event, schedule_supported):
+    from climate_monitor.meetings import process_batch
+    from climate_registry.owner_checks import SCHEDULE_REVIEW_BASIS, prepare_owner_checks
+    from climate_registry.publication import _approve, migrate_publication
+    from test_issue136_meetings import _database as native_database, _candidate
+
+    name = "Financing Adaptation Investment"
+    day, clock, room = "10 June 2027", "8:30 - 9:45", "Room 2"
+    context = f"# {name}\n\n{day} | {clock} | {room}\n\n{announcement}"
+    body = context + (f"\n\n{later_notice}" if later_notice else "")
+    database = native_database(tmp_path, [body])
+    migrate_publication(database, tmp_path / "backups", apply=True)
+    candidate = _candidate(name=name, event_type="meeting", date_evidence=day, location=room,
+        organizer=None, raw_time_text=clock, end_date=None, online_url=None,
+        deadline_type=None, deadline_date=None, deadline_evidence=None)
+    result = process_batch(database, "batch", prompt_text="fixture", prompt_version="v1", provider="fixture",
+        model="fixture", extractor=lambda request: {"events": [candidate]})
+    assert result["status"] == "succeeded", result
+    with sqlite3.connect(database) as db:
+        event, source = db.execute("SELECT event_id,event_source_id FROM climate_event_sources").fetchone()
+    fields = {"name": name, "event_type": "meeting", "status": "scheduled", "raw_date": day,
+        "start_date": "2027-06-10", "date_precision": "day", "raw_time_text": clock, "location": room}
+    manifest = _manifest(database, kind="meeting", identity=event, occurrence=source, fields=fields, body=body)
+    entry = manifest["observations"][0]
+    entry["schedule_review"] = {"basis": SCHEDULE_REVIEW_BASIS, "reason": "The retained official activity page lists this slot."}
+    for key in ("event_type", "status"):
+        entry["field_evidence"][key].update(excerpt=announcement, record_context=context)
+    for key in ("start_date", "date_precision"):
+        entry["field_evidence"][key]["excerpt"] = day
+    root = tmp_path / "runs"
+    assert prepare_owner_checks(database, [manifest], root=root)["ready"] == [manifest]
+    staged = _ingest(database, tmp_path, manifest)["candidate_sha256"]
+    review = owner_review_template(database, staged)
+    review.update(actor={"id": "independent-reviewer", "task_id": "independent-review-task"},
+        authorization_reference="owner authorization", audit_reference="independent source assessment",
+        reviewed_at="2026-10-15T23:01:00Z", decision="pass", reason="Reviewed exact proposal.")
+    decisions = next(iter(review["schedule_reviews"].values()))
+    params = {"queue_dir": tmp_path / "queue", "lifecycle_root": root,
+        "backup_dir": tmp_path / "backups", "apply": True}
+    original = database.read_bytes()
+    if same_event == schedule_supported == "confirmed":
+        with pytest.raises(RegistryInputError, match="must confirm the same event"):
+            approve_owner_check(database, review, **params)
+        with sqlite3.connect(database) as db:
+            with pytest.raises(ValueError, match="must confirm the same event"):
+                _approve(db, staged, {"schema_version": review["schema_version"], "candidate_sha256": staged,
+                    "decision": "pass", "actor": review["actor"], "reviewed_at": review["reviewed_at"],
+                    "authorization_reference": review["authorization_reference"],
+                    "audit_reference": review["audit_reference"], "reason": review["reason"],
+                    "source_checks": review["source_checks"]})
+            with pytest.raises(ValueError, match="requires exact independent review"):
+                _approve(db, staged, {"basis": "legacy accepted"}, status="accepted_legacy")
+        stale_evidence = deepcopy(review)
+        stale_evidence["source_checks"][0]["packet_sha256"] = "0" * 64
+        with pytest.raises(RegistryInputError, match="independent reviewer and exact evidence"):
+            approve_owner_check(database, stale_evidence, **params)
+    decisions.update(same_event=same_event, schedule_supported=schedule_supported,
+        reason=later_notice or announcement)
+    author = deepcopy(review)
+    author["actor"]["task_id"] = manifest["actor"]["task_id"]
+    with pytest.raises(RegistryInputError, match="independent reviewer and exact evidence"):
+        approve_owner_check(database, author, **params)
+    assert database.read_bytes() == original
+    if same_event != "confirmed" or schedule_supported != "confirmed":
+        with pytest.raises(RegistryInputError, match="must confirm the same event"):
+            approve_owner_check(database, review, **params)
+        assert database.read_bytes() == original
+        assert not _reader(database, tmp_path).meetings_all(base_date="2026-01-01")
+        return
+    assert approve_owner_check(database, review, **params)["status"] == "approved"
+    meetings = _reader(database, tmp_path).meetings_all(base_date="2026-01-01")
+    assert len(meetings) == 1 and meetings[0]["verification_status"] == "verified"
+    assert meetings[0]["location"] == room and meetings[0]["status"] == "scheduled"
 
 
 @pytest.mark.skipif(__import__('os').name == 'nt', reason='Existing native meeting fixture imports POSIX API management')

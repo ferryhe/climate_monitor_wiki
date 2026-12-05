@@ -27,10 +27,17 @@ const helpers = functionNames.map(name => {
   assert.ok(match, name);
   return match[0];
 }).join('\n');
-const ui = vm.runInNewContext(`${helpers}\n({ inlineFmt, renderSourceCards })`, { URL, URLSearchParams });
+const ui = vm.runInNewContext(`${helpers}\n({ inlineFmt, renderSourceCards, sourceNavigationHref })`, { URL, URLSearchParams });
 const inline = ui.inlineFmt('Claim [1], then grouped [1, 2].');
 const renderedCitations = [...inline.matchAll(/<button class="citation"[^>]*data-citation-index="(\d+)"/g)];
 assert.deepEqual(renderedCitations.map(match => match[1]), ['1', '1', '2']);
+assert.deepEqual([...ui.inlineFmt('会期见来源 [1，2]。').matchAll(/data-citation-index="(\d+)"/g)].map(match => match[1]), ['1', '2']);
+const sameName = { path: 'wiki/registry-meetings.md', heading: 'Annual Arctic Flood Resilience Forum' };
+const nativeDatesHref = ui.sourceNavigationHref({ ...sameName, entity_kind: 'meeting', entity_id: 'june' });
+const pdfDatesHref = ui.sourceNavigationHref({ ...sameName, entity_kind: 'pdf_meeting', entity_id: 'september' });
+assert.ok(decodeURIComponent(nativeDatesHref).includes('#meeting=id:june|name:'));
+assert.ok(decodeURIComponent(pdfDatesHref).includes('#meeting=id:september|name:'));
+assert.ok(decodeURIComponent(ui.sourceNavigationHref(sameName)).startsWith('#meeting=name:'));
 const renderSourceCards = ui.renderSourceCards;
 const cards = renderSourceCards([
   { index: 1, path: 'wiki/article-123.md', url: 'wiki/article-123.md', canonical_url: 'https://publisher.example/article', title: 'article-123', document_title: 'Real article title', corpus: 'wiki', matched_section: 'Verified article content', snippet: 'Exact cited passage.' },

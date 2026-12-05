@@ -49,7 +49,7 @@ def _observation(target):
         if not pages:
             continue
         page = pages[0]
-        content = target["pages"][page]
+        content = acceptance._retrieval_page(page, target["pages"][page])
         docid = "corpus/" + page
         documents[docid] = {"page": page, "markdown": content}
         retrieval = row["retrieval_facts"]
@@ -60,7 +60,10 @@ def _observation(target):
             excerpt = content
         answer = " ".join(value["text"] for value in row["query_requirements"]) or excerpt
         if retrieval.get("event_id"):
-            excerpt = content
+            from climate_registry.meeting_sections import meeting_wiki_sections
+            excerpt = next((body for _heading, body, binding in meeting_wiki_sections(content)
+                if binding.get("published_candidate_sha256") == row["serving_candidate_sha256"]
+                and (binding.get("entity_kind"), binding.get("entity_id")) == tuple(row["serving_entity"])), excerpt)
             answer = (retrieval.get("name") or "") + ". " + (retrieval.get("summary") or "") + "\n" + "\n".join(
                 ("Deadline" if field == "deadline_date" else field.replace("_", " ").capitalize()) + ": " + str(retrieval[field]) for field in (
                     "start_date", "end_date", "deadline_date", "date_precision", "deadline_type") if retrieval.get(field))
@@ -71,7 +74,7 @@ def _observation(target):
         queries.append({"query": "current content and what changed for " + row["entity_id"],
             "target": {key: row[key] for key in ("entity_kind", "entity_id")}, "hits": [hit], "answer": answer,
             "citations": [{"document_id": docid, "candidate_sha256": hit["candidate_sha256"], "excerpt": excerpt,
-                **{key: deepcopy(hit[key]) for key in ("date", "date_kind", "date_metadata")}}]})
+                **{key: deepcopy(hit[key]) for key in ("entity_kind", "entity_id", "date", "date_kind", "date_metadata")}}]})
     return {"activation": {"state": "active", "generation_id": "observed-generation",
             "registry_revision": target["registry_revision"], "mappings": mappings},
         "records": records, "pages": target["pages"], "documents": documents, "queries": queries,
@@ -544,6 +547,9 @@ def test_month_literal_precision_and_midpoint_are_part_of_acceptance(tmp_path):
     assert facts["publication_date"] == "2026-09-15" and facts["content_date_precision"] == "month"
     assert facts["publication_date_evidence"]["text"] == "Sep 2026"
     observed = _observation(target)
+    assert acceptance.check_surface(target, "display_api", _capture(tmp_path, observed))["status"] == "fail"
+    from climate_registry.wiki import public_http_article_dates
+    observed["records"][0]["payload"] = public_http_article_dates(observed["records"][0]["payload"])
     assert acceptance.check_surface(target, "display_api", _capture(tmp_path, observed))["status"] == "fixture_match"
     observed["records"][0]["payload"]["content_date_precision"] = "day"
     assert acceptance.check_surface(target, "display_api", _capture(tmp_path, observed))["status"] == "fail"
@@ -717,7 +723,8 @@ def test_unknown_pdf_or_dates_hit_identity_requires_unique_observed_page_and_can
     assert result["status"] == "unverified", result
     assert "retrieved_identity_unverified" in {gap["code"] for gap in result["gaps"]}
     hit["candidate_sha256"] = sha
-    assert acceptance.check_surface(target, "rag", _capture(tmp_path, observed))["status"] == "fixture_match"
+    result = acceptance.check_surface(target, "rag", _capture(tmp_path, observed))
+    assert result["status"] == ("fixture_match" if kind == "pdf_article" else "unverified"), result
     hit["candidate_sha256"] = "0" * 64
     assert acceptance.check_surface(target, "rag", _capture(tmp_path, observed))["status"] == "fail"
 
@@ -1137,7 +1144,6 @@ def test_round4_dates_require_actual_interval_and_deadline(tmp_path, source, sur
     hit, citation = query["hits"][0], query["citations"][0]
     name = facts["name"]
     for item in (hit, citation):
-        item["excerpt"] = target["pages"]["registry-meetings.md"]
         item["date_metadata"].update({field: facts[field] for field in ("start_date", "end_date", "deadline_date", "date_precision", "deadline_type")})
     query["answer"] = f"{name}. Start date: 2027-06-10. End date: 2027-06-12. Deadline: 2027-05-01. Deadline type: registration. Date precision: day."
     if facts.get("summary"): query["answer"] += " " + facts["summary"]
@@ -1181,7 +1187,6 @@ def test_round4_event_month_literal_is_not_a_source_stated_midpoint(tmp_path, so
     observed = _observation(target)
     query = observed["queries"][0]
     for item in (query["hits"][0], query["citations"][0]):
-        item["excerpt"] = target["pages"]["registry-meetings.md"]
         item["date_metadata"].update({field: facts[field] for field in ("start_date", "end_date", "deadline_date", "date_precision", "deadline_type")})
         if midpoint: item["date_metadata"].update(start_date="2027-06-15", date_precision="day")
     query["answer"] = f"{facts['name']} takes place in June 2027. Registration closes May 1, 2027."

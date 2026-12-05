@@ -553,6 +553,8 @@ def test_canonical_citation_tokens_bind_ids_before_display_order(tmp_path):
     assert "unread" not in turn.final_text("Unknown [[cite:unread]].")
     assert "Citation limitation" in turn.final_text("Unknown [[cite:unread]].")
     assert turn.final_text("Legacy [3].") == "Legacy [3]."
+    assert turn.final_text("会期见来源 [1，3]。") == "会期见来源 [1, 3]。"
+    assert turn.final_text("会期见来源 [1，99]。").startswith("会期见来源 [1]。\n\nCitation limitation:")
 
 
 def test_research_state_requires_read_ids_and_preserves_real_chronology_gap(tmp_path):
@@ -2248,6 +2250,36 @@ def test_meeting_type_and_location_filters_are_useful_offline(tmp_path):
     assert "IPCC expert review" not in answer["text"]
 
 
+def test_expert_nomination_and_planned_report_use_distinct_dates_and_labels(tmp_path):
+    from climate_delivery.templates.adapters import _key_date_rows
+    from climate_registry.acceptance import _event_date_evidence
+    from climate_registry.wiki import _meeting_date_text
+
+    chat = owner(tmp_path)
+    nomination = {**meeting("nomination", "Technical task force expert nominations", None),
+        "event_type": "deadline", "deadline_type": "nomination", "deadline_date": "2027-02-28",
+        "start_date": None, "end_date": None, "date_precision": "day",
+        "raw_date": "Nominations should be received by 28 February 2027."}
+    report = {**meeting("report", "Secretariat synthesis report", None),
+        "event_type": "planned_report_availability", "deadline_type": None, "deadline_date": "2027-09-30",
+        "start_date": None, "end_date": None, "date_precision": "day",
+        "raw_date": "The report is to be made available by 30 September 2027."}
+    chat.reader_factory = lambda: MeetingsReader([nomination, report])
+    for record, label in ((nomination, "Expert nomination deadline"), (report, "Planned report availability")):
+        excerpt = _meeting_date_text(record, "")
+        assert f"{label}: {record['deadline_date']}" in excerpt and record["raw_date"] in excerpt
+        assert _event_date_evidence(record, {"excerpt": excerpt}) == ([], [])
+        row, = _key_date_rows(record)
+        assert label in row[1]
+        turn = EvidenceTurn(chat, f"Show {label}", None, [])
+        evidence, = turn.search_knowledge(turn.question, target="meetings")
+        assert evidence["source"]["date"] == record["deadline_date"]
+        assert evidence["source"]["meeting_id"] != ""
+        assert label in evidence["text"] and "Submission deadline:" not in evidence["text"]
+        if record is report:
+            assert "Eligibility" not in evidence["text"]
+
+
 def test_meeting_filters_are_conjunctive_and_disclose_unknown_coverage(tmp_path):
     paris = {**meeting("offline-paris", "Paris conference", "Paris"), "event_type": "conference",
         "organizer": "OECD", "event_timezone": "Europe/Paris", "online_url": None}
@@ -3938,3 +3970,37 @@ def test_explicit_meeting_ordinals_keep_prior_identity_and_source_only_boundary(
     chat.responder.client = None
     fallback = chat.answer(question, context=previous["context"], history=[{"role": "assistant", "content": previous["text"]}])
     assert fallback["needs_clarification"] and not fallback["sources"]
+
+@pytest.mark.parametrize("month,start,end,confirmed,possible", [
+    ("2026-07", "2026-07-01", "2026-07-31", True, False),
+    ("2026-07", "2026-07-01", "2026-07-14", False, True),
+    ("2026-07", "2026-07-15", "2026-07-15", False, True),
+    ("2026-07", "2026-06-01", "2026-06-30", False, False),
+    ("2026-07", "2026-06-15", "2026-08-01", True, False),
+    ("2024-02", "2024-02-01", "2024-02-29", True, False),
+    ("2024-02", "2024-02-01", "2024-02-28", False, True),
+])
+def test_month_publication_window_never_confirms_a_partial_month(tmp_path, month, start, end, confirmed, possible):
+    from contextlib import nullcontext
+    chat = owner(tmp_path)
+    item = {"article_id": "month", "title": "Climate risk report", "summary": "Climate risks.",
+        "publication_date": month + "-15", "publication_date_evidence": {
+            "text": month, "source_date_precision": "month", "date_normalization": "month_midpoint"},
+        "content_date": month + "-15", "content_date_precision": "month",
+        "content_date_basis": "publication_date", "content_date_evidence": {
+            "text": month, "source_date_precision": "month", "date_normalization": "month_midpoint"}}
+    class Reader:
+        def public_snapshot(self, *, direct=False): return nullcontext()
+        def knowledge_chronology(self): return {}
+        def articles(self, **kwargs): return {"items": [item], "pagination": {"pages": 1}}
+        def pdf_articles_all(self): return []
+        def article(self, key): return item
+    chat.reader_factory = Reader
+    chat.responder.client = object()
+    turn = EvidenceTurn(chat, f"List climate reports published from {start} to {end}", None, [])
+    turn.now = datetime(2026, 8, 5, 16, tzinfo=timezone.utc)
+    result = turn.search_knowledge("climate report", target="recent_articles")
+    assert bool(result) is confirmed
+    assert any("overlapping part of this window" in note for note in turn.notes) is possible
+    if result:
+        assert month + "-15" not in json.dumps(result)

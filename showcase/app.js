@@ -299,8 +299,8 @@ function inlineFmt(raw) {
     .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
     .replace(/(?<!\w)_([^_\n]+)_(?!\w)/g, "<em>$1</em>")
     .replace(/https?:\/\/[^\s<]+/g, (url) => keepLink(url))
-    .replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (_, value) => value
-      .split(/\s*,\s*/)
+    .replace(/\[(\d+(?:\s*[,，]\s*\d+)*)\]/g, (_, value) => value
+      .split(/\s*[,，]\s*/)
       .map((index) => `<button class="citation" type="button" data-citation-index="${index}" aria-label="Show cited evidence [${index}]">[${index}]</button>`)
       .join(""))
     .replace(/\u0000(\d+)\u0000/g, (_, index) => links[index]);
@@ -455,14 +455,14 @@ function openHistoricalReport(reportDate, { updateHash = true, fallbackSourceUrl
   void loadRegistryReport(reportDate, sourceUrl, Boolean(checkedRole), originalUrl);
 }
 
-function displayDateSortKey(value) {
+function displayDateSortKey(value, precision) {
   const quarter = /^(\d{4})-Q([1-4])$/.exec(value);
   if (quarter) {
     const month = String((Number(quarter[2]) - 1) * 3 + 1).padStart(2, "0");
     return `${quarter[1]}-${month}-01`;
   }
   if (/^\d{4}$/.test(value)) return `${value}-01-01`;
-  if (/^\d{4}-\d{2}$/.test(value)) return `${value}-01`;
+  if (/^\d{4}-\d{2}$/.test(value)) return `${value}-${precision === "month" ? "15" : "01"}`;
   return value;
 }
 
@@ -499,7 +499,7 @@ function buildWorkspaceData(documents) {
     .sort((left, right) => {
       if (!left.displayDate) return right.displayDate ? 1 : 0;
       if (!right.displayDate) return -1;
-      return displayDateSortKey(right.displayDate).localeCompare(displayDateSortKey(left.displayDate));
+      return displayDateSortKey(right.displayDate, right.content_date_precision).localeCompare(displayDateSortKey(left.displayDate, left.content_date_precision));
     });
 
   return { rows, edges };
@@ -1086,9 +1086,10 @@ function renderSourceCards(sources) {
 
 function sourceNavigationTarget(source) {
   const path = source.path || "";
-  if (source.meeting_id || path === "wiki/registry-meetings.md") {
+  const meetingId = (["meeting", "pdf_meeting"].includes(source.entity_kind) && source.entity_id) || source.meeting_id || "";
+  if (meetingId || path === "wiki/registry-meetings.md") {
     const name = source.matched_section || (source.heading !== "meeting" ? source.heading : "") || source.title || "";
-    return { kind: "meeting", id: source.meeting_id || "", name };
+    return { kind: "meeting", id: meetingId, name };
   }
   const articleMatch = /^(?:wiki\/)?(pdf-)?article-(.+)\.md$/.exec(path);
   const articleId = source.article_id || (articleMatch
@@ -1119,7 +1120,15 @@ function sourceNavigationTarget(source) {
   const pdfObservationMatch = /^(?:wiki\/)?registry-source-observation-pdf-article-occurrence-([A-Za-z0-9_-]+)\.md$/.exec(path);
   if (pdfObservationMatch) {
     const roles = reviewedSourceRoles(source);
-    return { kind: "pdf-observation", id: `pdf-article-occurrence-${pdfObservationMatch[1]}`,
+    // A deduplicated Wiki page keeps its old path even when another occurrence supplies the approved evidence.
+    const proof = source.content_date_evidence;
+    const binding = proof?.source_binding;
+    const approvedDate = proof?.review_id || (proof?.table === "registry_reviews" && proof.record_id);
+    const boundOccurrence = approvedDate && binding?.owner_review_id && roles
+      && roles.checkedSourceUrl === safeSourceUrl(binding.final_url)
+      && roles.originalSourceUrl === safeSourceUrl(binding.source_url)
+      && /^pdf-article-occurrence-[A-Za-z0-9_-]+$/.test(binding.occurrence_id || "");
+    return { kind: "pdf-observation", id: boundOccurrence ? binding.occurrence_id : `pdf-article-occurrence-${pdfObservationMatch[1]}`,
       search: source.matched_section || source.document_title || source.title || "",
       url: roles?.checkedSourceUrl || safeSourceUrl(source.canonical_url || source.source_urls?.[0] || source.url),
       ...(roles ? { checkedSourceUrl: roles.checkedSourceUrl, originalUrl: roles.originalSourceUrl } : {}),
@@ -2047,8 +2056,9 @@ function registryMetric(label, value) {
 function registryArticleDateLabel(article, field) {
   const date = article?.[field];
   const evidence = article?.[`${field}_evidence`];
-  if (evidence?.date_normalization === "month_midpoint" && evidence.source_date_precision === "month") {
-    return `${evidence.text || date} (normalized to ${date} for sorting)${evidence.authority === "human_override" ? " · human override" : ""}`;
+  if ((evidence?.date_normalization === "month_midpoint" && evidence.source_date_precision === "month")
+      || (field === "content_date" && article.content_date_precision === "month")) {
+    return `${evidence?.text || date.slice(0, 7)}${field !== "content_date" && evidence?.authority === "human_override" ? " · human override" : ""}`;
   }
   return `${date}${evidence?.authority === "human_override" ? " · human override" : ""}`;
 }
@@ -2068,7 +2078,11 @@ function registryArticleDateSummary(article) {
   const summary = [article.publication_date
     ? `Published ${registryArticleDateLabel(article, "publication_date")}`
     : article.first_collected_at ? `First collected ${article.first_collected_at.slice(0, 10)}`
-    : article.collected_at ? `Collected ${article.collected_at.slice(0, 10)}` : "Date unknown"];
+    : article.collected_at ? `Collected ${article.collected_at.slice(0, 10)}`
+    : article.content_date && article.content_date_basis === "collection_time"
+      ? `${article.content_date_label} ${article.content_date}`
+      : article.content_date && ["source_updated_date", "source_revision_date"].includes(article.content_date_basis)
+        ? null : "Date unknown"].filter(Boolean);
   if (article.updated_date) summary.push(`${article.content_update ? "Updated" : "Source Updated date"} ${registryArticleDateLabel(article, "updated_date")}`);
   if (article.revision_date) summary.push(`${article.content_update ? "Version revised" : "Source Revision date"} ${registryArticleDateLabel(article, "revision_date")}`);
   if (article.content_date && article.content_date_basis === "content_version_discovery") {
@@ -2083,6 +2097,7 @@ function registryOccurrenceDateSummary(occurrence) {
     occurrence.publication_date ? `Publication date ${registryArticleDateLabel(occurrence, "publication_date")}` : "",
     occurrence.updated_date ? `Updated ${registryArticleDateLabel(occurrence, "updated_date")}` : "",
     occurrence.revision_date ? `Version revised ${registryArticleDateLabel(occurrence, "revision_date")}` : "",
+    occurrence.reviewed_collection_at ? `Collected on ${occurrence.reviewed_collection_at.slice(0, 10)}` : "",
   ].filter(Boolean).join(" · ");
 }
 
@@ -2213,6 +2228,21 @@ function meetingDateGroup(item) {
   return { key: `period:${label}`, label };
 }
 
+function meetingKeyDateLabel(item) {
+  if (item.event_type === "effective_date") return "Effective date";
+  if (item.event_type === "planned_report_availability") return "Planned report availability";
+  if (item.event_type === "deadline" && item.deadline_type === "submission") {
+    return item.deadline_derivation ? "Derived submission deadline" : "Submission deadline";
+  }
+  if (item.event_type === "deadline" && item.deadline_type === "nomination") return "Expert nomination deadline";
+  return "";
+}
+
+function meetingDerivedDeadline(item) {
+  const basis = item.deadline_derivation;
+  return basis ? `${item.deadline_date} (${basis.weeks_before} weeks before the scheduled opening on ${basis.anchor_date})` : "";
+}
+
 function meetingInstitution(item) {
   const values = [item.organizer, item.institution, item.publisher, item.source_name,
     typeof item.source === "string" ? item.source : item.source?.name];
@@ -2253,7 +2283,7 @@ async function loadRegistryMeetings({ focusId = "", focusName = "" } = {}) {
   const sequence = ++state.registry.meetingRequestSequence;
   renderRegistryNotice(els.registryMeetings, "Loading meetings…");
   const params = new URLSearchParams({ page: String(state.registry.meetingPage), page_size: "20" });
-  const query = focusName || els.registryMeetingSearch.value.trim();
+  const query = focusId ? "" : focusName || els.registryMeetingSearch.value.trim();
   if (query) params.set("query", query);
   const allDates = els.registryMeetingDateRange?.value === "all";
   const includeHistory = Boolean(allDates || focusId || focusName || query);
@@ -2285,7 +2315,8 @@ async function loadRegistryMeetings({ focusId = "", focusName = "" } = {}) {
         : null;
     const counts = payload.verification_counts || {};
     if (els.registryMeetingTitle) els.registryMeetingTitle.textContent = focusId || focusName
-      ? "Selected date" : query ? "Matching dates" : allDates ? "All dates" : "Upcoming meetings";
+      ? "Selected date" : query ? "Matching dates" : allDates ? "All dates"
+        : payload.items.some(meetingKeyDateLabel) ? "Upcoming dates" : "Upcoming meetings";
     els.registryMeetingCounts.textContent = focusId || focusName
       ? "Selected evidence record"
       : includeHistory
@@ -2305,12 +2336,13 @@ async function loadRegistryMeetings({ focusId = "", focusName = "" } = {}) {
       section.append(registryElement("h4", "meeting-date-group__date", group.label));
       const entries = registryElement("div", "meeting-date-group__entries");
       group.items.forEach((item) => {
+        const keyDateLabel = meetingKeyDateLabel(item);
         const card = registryElement("details", "meeting-entry");
         card.dataset.meetingId = item.canonical_event_id || item.event_id || item.occurrence_id || "";
         const summary = registryElement("summary", "meeting-entry__summary");
         summary.append(registryElement("span", "meeting-entry__name", item.name),
           registryElement("span", "meeting-entry__institution", meetingInstitution(item)),
-          registryElement("span", "meeting-entry__location-short", meetingLocationSummary(item)));
+          registryElement("span", "meeting-entry__location-short", keyDateLabel || meetingLocationSummary(item)));
         card.append(summary);
         const body = registryElement("div", "meeting-entry__body");
         const fields = registryElement("dl", "detail-meta");
@@ -2319,23 +2351,32 @@ async function loadRegistryMeetings({ focusId = "", focusName = "" } = {}) {
         const eventEndBound = registryDateEndBound(eventEnd, item.date_precision);
         const isPast = eventEndBound && eventEndBound < new Date().toISOString().slice(0, 10);
         const displayStatus = isPast && item.status === "scheduled" ? "Past" : item.status;
-        const values = { "Date(s)": item.raw_date || partialDateText || [item.start_date, item.end_date].filter(Boolean).join(" through ") || item.deadline_date,
+        const session = item.owner_agent_verification?.actual_session;
+        const separateDateEvidence = session || item.deadline_derivation || item.owner_agent_verification?.official_version_origin;
+        const values = { [keyDateLabel || (session ? "Actual dates (Beijing time)" : "Date(s)")]:
+          (session && [item.start_date, item.end_date].filter(Boolean).join(" through ")) ||
+          meetingDerivedDeadline(item) || (separateDateEvidence && item.start_date) ||
+          item.raw_date || partialDateText || [item.start_date, item.end_date].filter(Boolean).join(" through ") || item.deadline_date,
+          "Original planned dates": session && [session.planned_start_date, session.planned_end_date].join(" through "),
+          "Source wording": separateDateEvidence && item.raw_date,
           "Time": item.raw_time_text === partialDateText ? "" : item.raw_time_text,
           "Timezone": item.event_timezone || item.timezone, "Host": item.organizer,
           "Status": displayStatus, "Relevance": item.relevance || item.relevance_reason,
-          "Deadline": item.deadline_date ? `${item.deadline_type || "Deadline"}: ${item.deadline_date}` : "" };
+          "Deadline": item.deadline_date && !keyDateLabel ? `${item.deadline_type || "Deadline"}: ${item.deadline_date}` : "" };
         Object.entries(values).forEach(([label, value]) => {
           if (value) fields.append(registryElement("dt", "", label), registryElement("dd", "", value));
         });
-        appendMeetingLocations(fields, item);
+        if (!keyDateLabel || item.location) appendMeetingLocations(fields, item);
         body.append(fields);
         const checkedSourceUrl = reviewedCheckedSourceUrl(item);
         const originalSourceUrl = safeSourceUrl(item.original_source_url || item.owner_agent_verification?.source_url);
-        const urls = [...new Set([...(item.source_urls || []), ...(item.sources || []).map((source) => source.source_url), item.online_url])];
+        const urls = [...new Set([...(item.source_urls || []), ...(item.sources || []).map((source) => source.source_url),
+          item.online_url, item.deadline_derivation?.anchor_url, session?.planned_source_url, session && originalSourceUrl])];
         urls.forEach((url) => {
           const safe = safeSourceUrl(url);
           if (!safe) return;
-          const label = checkedSourceUrl && safe === checkedSourceUrl ? "Open checked source"
+          const label = session && safe === session.planned_source_url ? "Official schedule"
+            : checkedSourceUrl && safe === checkedSourceUrl ? "Open checked source"
             : checkedSourceUrl && originalSourceUrl && safe === originalSourceUrl ? "Original source link (provenance)" : url;
           const link = registryElement("a", "registry-source-link", label);
           link.href = safe; link.target = "_blank"; link.rel = "noopener noreferrer";
@@ -2419,11 +2460,11 @@ async function openPdfObservationEvidence(occurrenceId, { search = "", url = "",
         if (navigationSequence !== state.registry.evidenceNavigationSequence) return;
         for (const item of payload.items || []) {
           if (item.latest_occurrence?.occurrence_id === occurrenceId) {
-            const roles = reviewedSourceRoles(item.latest_occurrence) || reviewedSourceRoles(item);
+            const roles = reviewedSourceRoles(item.latest_occurrence);
             const checkedUrl = roles?.checkedSourceUrl || (fallbackSourceIsChecked ? safeSourceUrl(url) : "");
             const originalUrl = roles?.originalSourceUrl || (fallbackSourceIsChecked ? safeSourceUrl(originalSourceUrl) : "");
-            if (checkedUrl) await loadRegistryArticle(item.article_id, "pdf", checkedUrl, true, originalUrl);
-            else await loadRegistryArticle(item.article_id, "pdf", url);
+            if (checkedUrl) await loadRegistryArticle(item.article_id, "pdf", checkedUrl, true, originalUrl, occurrenceId);
+            else await loadRegistryArticle(item.article_id, "pdf", url, false, "", occurrenceId);
             return;
           }
           if (item.article_id) candidateIds.add(item.article_id);
@@ -2443,11 +2484,11 @@ async function openPdfObservationEvidence(occurrenceId, { search = "", url = "",
         if (navigationSequence !== state.registry.evidenceNavigationSequence) return;
         if ((article.occurrences || []).some((occurrence) => occurrence.occurrence_id === occurrenceId)) {
           const occurrence = article.occurrences.find((item) => item.occurrence_id === occurrenceId);
-          const roles = reviewedSourceRoles(occurrence) || reviewedSourceRoles(article);
+          const roles = reviewedSourceRoles(occurrence);
           const checkedUrl = roles?.checkedSourceUrl || (fallbackSourceIsChecked ? safeSourceUrl(url) : "");
           const originalUrl = roles?.originalSourceUrl || (fallbackSourceIsChecked ? safeSourceUrl(originalSourceUrl) : "");
-          if (checkedUrl) await loadRegistryArticle(articleId, "pdf", checkedUrl, true, originalUrl);
-          else await loadRegistryArticle(articleId, "pdf", url);
+          if (checkedUrl) await loadRegistryArticle(articleId, "pdf", checkedUrl, true, originalUrl, occurrenceId);
+          else await loadRegistryArticle(articleId, "pdf", url, false, "", occurrenceId);
           return;
         }
       }
@@ -3096,23 +3137,34 @@ async function loadImportedRegistryReport(documentId, page = 1) {
       }
       const block = registryElement("details", "meeting-entry");
       const summary = registryElement("summary", "meeting-entry__summary");
+      const keyDateLabel = meetingKeyDateLabel(item);
       summary.append(registryElement("span", "meeting-entry__name", item.name || "Calendar item"),
         registryElement("span", "meeting-entry__institution", item.organizer || item.publisher || ""),
-        registryElement("span", "meeting-entry__location-short", item.location || ""));
+        registryElement("span", "meeting-entry__location-short", keyDateLabel || item.location || ""));
       block.append(summary);
       const body = registryElement("div", "meeting-entry__body");
       const values = registryElement("dl", "detail-meta");
-      Object.entries({ "Kind": item.kind,
-        "Date(s)": item.raw_date || [item.start_date, item.end_date].filter(Boolean).join(" through ") || item.deadline_date,
-        "Host": item.organizer || item.publisher, "Relevance": item.relevance || item.relevance_reason,
+      const session = item.owner_agent_verification?.actual_session;
+      const separateDateEvidence = session || item.deadline_derivation || item.owner_agent_verification?.official_version_origin;
+      Object.entries({ "Kind": keyDateLabel ? "" : item.kind,
+        [keyDateLabel || (session ? "Actual dates (Beijing time)" : "Date(s)")]:
+          (session && [item.start_date, item.end_date].filter(Boolean).join(" through ")) ||
+          meetingDerivedDeadline(item) || (separateDateEvidence && item.start_date) ||
+          item.raw_date || [item.start_date, item.end_date].filter(Boolean).join(" through ") || item.deadline_date,
+        "Original planned dates": session && [session.planned_start_date, session.planned_end_date].join(" through "),
+        "Source wording": separateDateEvidence && item.raw_date,
+        "Host": item.organizer || (!keyDateLabel && item.publisher), "Relevance": item.relevance || item.relevance_reason,
         "Location": item.location }).forEach(([label, value]) => {
         if (value) values.append(registryElement("dt", "", label), registryElement("dd", "", value));
       });
       body.append(values);
-      [...new Set([...(item.source_urls || []), item.online_url])].forEach((url) => {
+      [...new Set([...(item.source_urls || []), item.online_url, item.deadline_derivation?.anchor_url,
+        session?.planned_source_url, session && item.original_source_url])].forEach((url) => {
         const safe = safeSourceUrl(url);
         if (!safe) return;
-        const link = registryElement("a", "registry-source-link", url);
+        const label = session && safe === session.planned_source_url ? "Official schedule"
+          : session && safe === item.original_source_url ? "Original source link (provenance)" : url;
+        const link = registryElement("a", "registry-source-link", label);
         link.href = safe; link.target = "_blank"; link.rel = "noopener noreferrer";
         body.append(link);
       });
@@ -3248,7 +3300,7 @@ function resetRegistryArticleDetail(title, fallbackSourceUrl = "", fallbackSourc
 }
 
 async function loadRegistryArticle(articleId, articleSource = "registry", fallbackSourceUrl = "",
-  fallbackSourceIsChecked = false, originalSourceUrl = "") {
+  fallbackSourceIsChecked = false, originalSourceUrl = "", occurrenceId = "") {
   showMobileDetail(els.registryArticlesPanel);
   state.registry.evidenceNavigationSequence += 1;
   const requestSequence = ++state.registry.articleDetailRequestSequence;
@@ -3259,7 +3311,8 @@ async function loadRegistryArticle(articleId, articleSource = "registry", fallba
     const endpoint = pdfSource
       ? "/api/registry/pdf-intake/articles"
       : "/api/registry/articles";
-    const article = await registryFetch(`${endpoint}/${encodeURIComponent(articleId)}`);
+    const occurrenceQuery = pdfSource && occurrenceId ? `?occurrence_id=${encodeURIComponent(occurrenceId)}` : "";
+    const article = await registryFetch(`${endpoint}/${encodeURIComponent(articleId)}${occurrenceQuery}`);
     if (!isCurrentRequest()) {
       return;
     }
@@ -3267,8 +3320,21 @@ async function loadRegistryArticle(articleId, articleSource = "registry", fallba
     const annotationBasis = article.source_annotation?.source_basis;
     const usesAlternatePublisherPage =
       annotationBasis === "official_replacement" || annotationBasis === "publisher_excerpt";
-    const checkedSourceUrl = reviewedCheckedSourceUrl(article);
+    const proof = pdfSource && article.content_date_basis === "collection_time" ? article.content_date_evidence : null;
+    const binding = proof?.source_binding;
+    const datedOccurrence = proof?.review_id && binding && (article.occurrences || []).find((row) =>
+      row.occurrence_id === binding.occurrence_id
+      && row.reviewed_collection_at_evidence?.review_id === proof.review_id
+      && row.owner_agent_verification?.review_id === binding.owner_review_id
+      && row.owner_agent_verification?.capture_sha256 === binding.capture_sha256
+      && reviewedCheckedSourceUrl(row) === safeSourceUrl(binding.final_url));
+    const requestedOccurrence = pdfSource && occurrenceId
+      ? (article.occurrences || []).find((row) => row.occurrence_id === occurrenceId) : null;
+    const checkedSourceUrl = pdfSource && occurrenceId
+      ? reviewedCheckedSourceUrl(requestedOccurrence) || (fallbackSourceIsChecked ? safeSourceUrl(fallbackSourceUrl) : "")
+      : reviewedCheckedSourceUrl(datedOccurrence || article);
     const sourceUrl = safeSourceUrl(checkedSourceUrl ||
+      requestedOccurrence?.raw_url ||
       (usesAlternatePublisherPage && article.source_annotation?.source_url) ||
         article.original_url ||
         article.canonical_url);
@@ -3319,12 +3385,13 @@ async function loadRegistryArticle(articleId, articleSource = "registry", fallba
     if (!article.publication_date && article.report_date) {
       metrics.push(registryMetric("Report date (publication unconfirmed)", article.report_date));
     }
-    if (!collectedAt && !article.information_date && !article.publication_date && !article.report_date) {
+    if (!collectedAt && !article.information_date && !article.publication_date && !article.report_date && !article.content_date) {
       metrics.push(registryMetric("Date basis", "Unconfirmed"));
     }
     els.registryArticleMeta.append(...metrics);
     if (article.content_date) {
-      els.registryArticleMeta.append(registryMetric(article.content_date_label || "Content date", `${article.content_date} · ${article.content_date_authority}`));
+      const date = article.content_date_precision === "month" ? registryArticleDateLabel(article, "content_date") : article.content_date;
+      els.registryArticleMeta.append(registryMetric(article.content_date_label || "Content date", `${date} · ${article.content_date_authority}`));
     }
     if (article.content_update?.change_note) {
       els.registryArticleMeta.append(registryMetric("What changed", article.content_update.change_note));

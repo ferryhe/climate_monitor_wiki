@@ -72,6 +72,26 @@ Each observation has:
   whose values differ from, or are absent in, `public_fields`. No excluded raw
   prose, classification, relevance, venue, timezone, or deadline fills the scope.
 
+For a native meeting whose official announcement uses different wording for
+`meeting` and `scheduled`, an observation can include `schedule_review` with
+`basis: same_event_published_schedule` and a nonempty `reason`. It must keep the
+exact retained source body and URL, primary event title, day, clock and venue,
+and any timezone explicitly given in that slot. If supplied, the original
+date wording must quote the day in the same slot. Both normalized values need a
+verbatim statement and the same primary record context in `field_evidence`.
+Ingest stages the proposal as unchecked. It leaves the literal evidence path
+available for meetings that quote both terms.
+
+The independent review template lists `schedule_reviews` for the exact source
+attempts that need this judgment. The reviewer reads the full frozen body and
+records `same_event: confirmed` and `schedule_supported: confirmed` with a reason
+only when the statement concerns the actual event and its official schedule
+still supports every proposed field. A cancellation or later change affecting
+that event, an announcement of a different event, or unresolved meaning keeps
+the candidate unpublished. Notices for other events must be checked in their
+own context. A generic final review or a legacy acceptance cannot publish a
+schedule proposal.
+
 Example field evidence:
 
 ```json
@@ -86,6 +106,28 @@ An unavailable/unsupported observation has empty `public_fields` and
 A complete corrected public scope can be verified while the original remains
 partial/conflicting. This does not label the unsupported original as verified.
 
+### Official report Overview PDF
+
+A `pdf_article` v2 check may take its title, summary and editorial evidence from a separately listed
+official Overview. The plan retains the report directory as its original URL. Provide
+`source_identity.kind: "official_report_overview"`, the shared `report_number`,
+the same-job `directory_handoff` and `directory_text`, the separate `attachment_handoff`,
+and the exact `extraction_tool` and `pypdf_version`. The directory must name the full report and
+Overview under the same document number with distinct publisher URLs. The report title must match
+the original PDF title or title link. An original link whose label is only the directory URL needs
+the matching title reference from the same PDF passage in the same check.
+The Overview PDF must carry that number and identify itself in its front matter. The new v2 summary labels its scope as
+“official Overview” and supplies its literal `field_evidence.summary.supporting_passages` as
+`{"page": <PDF file page>, "excerpt": "<text>"}` entries.
+
+Pass `--overview-runtime /path/to/local/runtime` to `prepare-owner` and `ingest-owner-check`.
+These commands re-open both original caller-owned Jobs with the existing 8 MiB limit
+and verify the directory derivation and the local PDF extraction. Keep that archive locally.
+Each exact-source O3 `overview_reviews` entry must confirm `same_work` and
+`overview_scope_supported`, with a reason from an independent reviewer. O4 and public
+reads use the frozen proof. They do not need the source archive. Dates use the separate typed
+publication date workflow against the directory. The public checked URL points to the Overview.
+
 ## Ingest, inspect the new candidate, then independently approve
 
 The same commands accept one object or a JSON list of up to 100 objects. Use a
@@ -94,6 +136,15 @@ with one intake-writer lock, one Registry transaction, and one backup per phase.
 Canonical identities must be unique in an ingest batch. Dry runs make no backup
 or business write. Results return the exact `backup_path`; retain/verify it using
 the existing operational backup policy. Use the real intake queue directory.
+
+For an apply bound to a reviewed SQLite file, pass
+`--expected-database-sha256 SHA` with the file's lowercase SHA-256. Ingest
+rejects a mismatch or SQLite sidecar files before opening its write transaction.
+The native receipt includes `committed_database_sha256`, measured after commit
+and connection close while both writer locks are still held. If ingest reports
+that the transaction may have committed, or the process is interrupted without
+a receipt, inspect the exact owner runs, attempts and latest candidates before
+retrying.
 
 ```sh
 python -m climate_registry ingest-owner-check --database /data/registry.sqlite3 --queue-dir /data/intake --input checks.json

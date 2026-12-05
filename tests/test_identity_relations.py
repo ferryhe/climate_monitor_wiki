@@ -1131,6 +1131,21 @@ def test_approved_dates_alias_merges_current_identity_and_retains_source_occurre
     for direct in (True, False):
         with reader.public_snapshot(direct=direct):
             check(reader)
+    from climate_registry import acceptance
+    from climate_registry.meeting_sections import DATES_WIKI_PAGE, meeting_wiki_sections
+    from climate_registry.publication import public_wiki_pages
+    from agentic_wiki.wiki_agent import WikiKnowledgeBase
+    page = public_wiki_pages(database, page=DATES_WIKI_PAGE)[DATES_WIKI_PAGE]
+    _, section, reference = meeting_wiki_sections(page)[0]
+    assert reference == {"entity_kind": "pdf_meeting", "entity_id": "target",
+        "published_candidate_sha256": staged["candidate_sha256"]}
+    inventory = acceptance.freeze_target(database)
+    source_inventory = next(row for row in inventory["entities"] if row["entity_kind"] == "pdf_meeting" and row["entity_id"] == "source")
+    assert source_inventory["present"] and source_inventory["serving_entity"] == ["pdf_meeting", "target"]
+    assert source_inventory["serving_candidate_sha256"] == staged["candidate_sha256"]
+    wiki = WikiKnowledgeBase(tmp_path/"wiki", tmp_path/"sources", approved_registry_snapshot=database)
+    hit = next(hit for hit in wiki.search(event["name"]) if hit.chunk.date_metadata == reference)
+    assert hit.chunk.markdown == section
     root = tmp_path/"static"; (root/"wiki").mkdir(parents=True)
     output = root/"wiki/public-registry.json"
     export_public_snapshot(database, output)

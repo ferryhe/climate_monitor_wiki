@@ -239,7 +239,10 @@ def _key_date(item: dict[str, Any], run_date: str | None = None) -> tuple[str, s
 
 def calendar_details(item: dict[str, Any]) -> tuple[str, ...]:
     """Return supplied venue/context outside the linked event-name cell."""
+    from climate_monitor.meeting_fields import deadline_derivation_text
     details = []
+    if basis := deadline_derivation_text(item):
+        details.append(f"Derived deadline: {basis}. Official session schedule: {item['deadline_derivation']['anchor_url']}")
     if item.get("location"):
         details.append("Location: " + str(item["location"]))
     source_urls = [value for value in (item.get("url"), item.get("source_url")) if value]
@@ -263,17 +266,22 @@ def calendar_details(item: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _key_date_rows(item: dict[str, Any], run_date: str | None = None) -> tuple[tuple[str, str, str, str, str], ...]:
+    from climate_monitor.meeting_fields import key_date_label
     deadline = item.get("deadline_date")
+    label = key_date_label(item)
     rows = []
-    pure_deadline = item.get("event_type") == "deadline" and not item.get("start_date") and not item.get("end_date")
+    pure_deadline = (item.get("event_type") in {"deadline", "planned_report_availability"}
+        and not item.get("start_date") and not item.get("end_date"))
     if not deadline or (not pure_deadline and any(item.get(field) for field in ("start_date", "end_date", "raw_date", "raw_time_text"))):
-        rows.append(_key_date(item, run_date))
+        rows.append(_key_date(dict(item, name=f"{label}: {item.get('name') or 'Key date'}") if label else item, run_date))
     if deadline:
         # The meeting contract verifies deadline_date independently of event precision.
         deadline = _date(deadline)
         deadline_type = item.get("deadline_type")
         name = item.get("name") or "Key date"
-        if deadline_type:
+        if label:
+            name = f"{label}: {name}"
+        elif deadline_type:
             name = f"Deadline: {deadline_type} — {name}"
         rows.append(_key_date(dict(item, start_date=deadline, end_date=deadline,
             date_precision="day", raw_date=item.get("raw_date") if pure_deadline else None, raw_time_text=None,

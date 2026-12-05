@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../showcase/app.js', import.meta.url), 'utf8');
+const approvedPage = process.argv[2] && JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const start = source.indexOf('async function loadImportedRegistryReport(');
 const end = source.indexOf('\nfunction appendRegistryTags(', start);
 const element = (tag = 'div', className = '', text = '') => ({
@@ -27,6 +28,7 @@ const context = vm.createContext({
   appendInformationCheck(container) { container.append(element('p', '', 'PDF import · URL accessible')); },
   registryFetch: async (path) => {
     calls.push(path);
+    if (approvedPage && path.startsWith(`/api/registry/pdf-intake/reports/${approvedPage.document_sha256}?`)) return approvedPage;
     if (path.includes('old')) return new Promise((resolve) => { resolveOld = resolve; });
     if (path.includes('reference')) return {report_title: 'Reference report', filename: 'second.pdf',
       articles: [{article_id: 'alias-article', title: 'Verified canonical article title', metadata_only: true,
@@ -40,13 +42,21 @@ const context = vm.createContext({
         report_date: '2026-09-28', page: 19, raw_url: 'https://example.org/a', summary: 'Raw occurrence summary'}]}],
       calendar_items: second ? [{name: 'Meeting', kind: 'event', raw_date: 'October 20', organizer: 'Host',
         relevance: 'Climate', location: 'Online', page: 23, date_evidence: 'Internal detail',
-        source_urls: ['https://example.org/event']}] : [],
+        source_urls: ['https://example.org/event']},
+        {name: 'Technical task force nominations', event_type: 'deadline', deadline_type: 'nomination',
+          deadline_date: '2027-02-28', raw_date: 'Nominations should be received by 28 February 2027.',
+          source_urls: ['https://example.org/nomination']},
+        {name: 'Secretariat synthesis report', event_type: 'planned_report_availability', deadline_date: '2027-09-30',
+          raw_date: 'The report is to be made available by 30 September 2027.',
+          source_urls: ['https://example.org/report-plan']}] : [],
       article_offset: second ? 5 : 0, pagination: {page: second ? 2 : 1, pages: 2, total: 7},
       pages: [{page: 1, text: 'Extracted text should never render'}] };
   },
 });
 vm.runInContext(source.match(/function registryArticleDateLabel\([^]*?\n\}/)[0], context);
 vm.runInContext(source.match(/function registryOccurrenceDateSummary\([^]*?\n\}/)[0], context);
+vm.runInContext(source.match(/function meetingKeyDateLabel\([^]*?\n\}/)[0], context);
+vm.runInContext(source.match(/function meetingDerivedDeadline\([^]*?\n\}/)[0], context);
 vm.runInContext(source.match(/function showMobileDetail\([^]*?\n\}/)[0] + '\n' +
   source.match(/function reviewedCheckedSourceUrl\([^]*?\n\}/)[0] + '\n' +
   source.match(/function reviewedSourceRoles\([^]*?\n\}/)[0] + '\n' + source.slice(start, end) + '\nglobalThis.load = loadImportedRegistryReport;', context);
@@ -89,6 +99,9 @@ assert.ok(displayed.includes('6. Article'));
 assert.ok(!displayed.includes('Complete summary'));
 assert.ok(!displayed.includes('Executive Summary'));
 assert.ok(displayed.includes('Date(s)') && displayed.includes('Host') && displayed.includes('Location'));
+assert.ok(displayed.includes('Expert nomination deadline'));
+assert.ok(displayed.includes('Planned report availability'));
+assert.ok(!displayed.includes('Submission deadline'));
 assert.ok(!displayed.includes('Internal detail'));
 assert.ok(!displayed.some((text) => text.includes('Extracted text')));
 const secondNodes = nodes(els.registryImportedReport);
@@ -155,3 +168,16 @@ assert.equal(references.find((node) => node.text === 'IAIS Annual Conference 202
 const articleReference = references.find((node) => node.className === 'registry-article-link');
 assert.equal(articleReference.dataset.articleId, 'canonical-article');
 assert.equal(articleReference.dataset.articleSource, 'registry');
+
+if (approvedPage) {
+  await context.load(approvedPage.document_sha256);
+  assert.equal(calls.at(-1), `/api/registry/pdf-intake/reports/${approvedPage.document_sha256}?page=1&page_size=5`);
+  const approved = nodes(els.registryImportedReport).find(node => node.className === 'meeting-entry');
+  assert.ok(approved);
+  const data = approvedPage.calendar_items[0];
+  const basis = data.deadline_derivation;
+  assert.ok(texts(approved).includes('Derived submission deadline'));
+  assert.ok(texts(approved).includes(`${data.deadline_date} (${basis.weeks_before} weeks before the scheduled opening on ${basis.anchor_date})`));
+  assert.ok(texts(approved).includes(data.raw_date));
+  assert.ok(nodes(approved).some(node => node.tag === 'a' && node.href === basis.anchor_url));
+}

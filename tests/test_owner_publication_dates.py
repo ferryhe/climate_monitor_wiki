@@ -50,11 +50,11 @@ def _seed(tmp_path, source="native"):
     return database
 
 
-def _date_manifest(database, *, source="native", date="2026-10-02", date_kind="published", alternate=False):
+def _date_manifest(database, *, source="native", date="2026-10-02", date_kind="published", alternate=False, occurrence=None):
     manifest = plan_owner_check(database, "article" if source == "native" else "pdf_article",
         "good" if source == "native" else "pdf-good", publication_date_only=True)
     target = next(item for item in manifest["plan"]["targets"]
-        if item["occurrence_id"] == ("core:good" if source == "native" else "occurrence"))
+        if item["occurrence_id"] == (occurrence or ("core:good" if source == "native" else "occurrence")))
     body = "Title good\nOriginal PDF title\nOfficial record for " + target["source_url"] + "\nPublished: " + date
     raw = body.encode()
     actual_url = "https://example.org/research-directory" if alternate else target["source_url"]
@@ -118,6 +118,59 @@ def _date_review(database, tmp_path, sha):
 
 def _approve(database, tmp_path, receipt):
     return approve_owner_check(database, receipt, lifecycle_root=tmp_path / "runs", queue_dir=tmp_path/"queue", backup_dir=tmp_path/"backups", apply=True)
+
+
+@pytest.mark.parametrize("excerpt", ["19–32 May 2027", "May 19th to 32nd 2027", "May 19th to 32 2027", "May 19st, 2027"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_new_publication_date_rejects_invalid_ordinal_range_before_normalization(tmp_path, excerpt, apply):
+    database = _seed(tmp_path)
+    manifest = _date_manifest(database, date="2027-05-19")
+    entry = manifest["observations"][0]
+    body = entry["capture"]["text"].replace("2027-05-19", excerpt)
+    raw = body.encode()
+    entry["capture"].update(text=body, bytes_base64=base64.b64encode(raw).decode(), sha256=hashlib.sha256(raw).hexdigest())
+    entry["field_evidence"]["publication_date"]["excerpt"] = excerpt
+    before = hashlib.sha256(database.read_bytes()).hexdigest()
+    with pytest.raises(RegistryInputError, match="date"):
+        ingest_owner_check(database, manifest, queue_dir=tmp_path/"queue", backup_dir=tmp_path/"backups", apply=apply)
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
+    assert not list((tmp_path/"backups").glob("*"))
+
+
+def test_legacy_date_only_invalid_ordinal_range_remains_visible_and_repeatable(tmp_path, monkeypatch):
+    import climate_registry.owner_dates as dates
+    import climate_registry.owner_checks as owner
+    database = _seed(tmp_path)
+    manifest = _date_manifest(database, date="2027-05-19")
+    entry = manifest["observations"][0]
+    excerpt = "May 19th to 32nd 2027"
+    body = entry["capture"]["text"].replace("2027-05-19", excerpt)
+    raw = body.encode()
+    entry["capture"].update(text=body, bytes_base64=base64.b64encode(raw).decode(), sha256=hashlib.sha256(raw).hexdigest())
+    entry["field_evidence"]["publication_date"]["excerpt"] = excerpt
+    original_manifest, original_observation = dates.validate_date_manifest, owner.validate_observation
+    def legacy_manifest(*args, **kwargs):
+        kwargs["strict_ranges"] = False
+        return original_manifest(*args, **kwargs)
+    def legacy_observation(*args, **kwargs):
+        kwargs["strict_ranges"] = False
+        return original_observation(*args, **kwargs)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(dates, "validate_date_manifest", legacy_manifest)
+        legacy.setattr(owner, "validate_observation", legacy_observation)
+        staged = _ingest(database, tmp_path, manifest)
+        receipt = _date_review(database, tmp_path, staged["candidate_sha256"])
+    with pytest.raises(RegistryInputError, match="date interval"):
+        _approve(database, tmp_path, receipt)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(dates, "validate_date_manifest", legacy_manifest)
+        legacy.setattr(owner, "validate_observation", legacy_observation)
+        assert _approve(database, tmp_path, receipt)["status"] == "approved"
+    assert _reader(database, tmp_path).article("good")["publication_date"] == "2027-05-19"
+    prepared = owner.prepare_owner_checks(database, [manifest], root=tmp_path/"runs")
+    assert len(prepared["invalid"]) == 1 and prepared["invalid"][0]["reason"].startswith("candidate_changed:")
+    assert _ingest(database, tmp_path, manifest)["status"] == "no-op"
+    assert _approve(database, tmp_path, receipt)["status"] == "no-op"
 
 
 def _item(reader, source):
@@ -273,11 +326,11 @@ def test_selected_month_update_evidence_survives_materialized_lists_and_static_e
     with reader.public_snapshot():
         check(reader)
     page = public_wiki_pages(database, reader=reader, page="article-good.md")["article-good.md"]
-    assert "Updated: November 2025 (normalized to 2025-11-15 for sorting)" in page
+    assert "Updated: November 2025" in page
     root = tmp_path/"static"; (root/"wiki").mkdir(parents=True)
     export_public_snapshot(database, root/"wiki/public-registry.json")
     static_pages = json.loads((root/"wiki/public-registry.json").read_text(encoding="utf-8"))["wiki_pages"]
-    assert "Updated: November 2025 (normalized to 2025-11-15 for sorting)" in static_pages["article-good.md"]
+    assert "Updated: November 2025" in static_pages["article-good.md"]
     check(RegistryReader.from_public_export(root))
 
 
@@ -499,12 +552,13 @@ def test_date_only_month_midpoint_provenance_is_visible_in_api_and_article_list(
     api_server._clear_registry_list_cache()
     client = TestClient(api_server.app)
     detail = client.get("/api/registry/pdf-intake/articles/pdf-good").json()
-    assert detail["publication_date"] == "2026-09-15"
+    assert detail["publication_date"] == "2026-09"
+    assert _reader(database, tmp_path).pdf_article("pdf-good")["publication_date"] == "2026-09-15"
     assert detail["publication_date_evidence"]["text"] == literal
     assert detail["publication_date_evidence"]["date_normalization"] == "month_midpoint"
     listed = client.get("/api/registry/articles?include_pdf=true&page_size=100").json()["items"]
     card = next(item for item in listed if item["article_id"] == "pdf-good")
-    assert card["publication_date"] == "2026-09-15"
+    assert card["publication_date"] == "2026-09"
     assert card["publication_date_evidence"]["source_date_precision"] == "month"
 
 

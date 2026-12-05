@@ -2567,6 +2567,97 @@ def test_source_timezone_labels_are_preserved_without_guessing(tmp_path, monkeyp
             query_events(database, base_date="2027-01-01", timezone_name=label)
 
 
+
+@pytest.mark.parametrize(("label", "source_label"), (("+03", "+03"), ("GST", "(GST)")))
+def test_event_schedule_binds_separate_date_and_time_to_its_heading(label, source_label):
+    body = (
+        "# Water Resilience Workshop\n\n[Events](https://example.com/events)\n\n"
+        "Share:\n\n- [Share on LinkedIn](https://example.com/share)\n\n"
+        "Published on 10 November 2026\n\nDate\n\n"
+        f"10 December 2026 08:30\n- 09:45 {source_label} | Exhibition Center"
+        " | Other side event 11:00 - 12:00 +02\n\n"
+        "## Water Conference\n\n8 December 2026 | 08:30 - 09:45 +02\n"
+    )
+    event = _candidate(
+        name="Water Resilience Workshop", event_type="meeting", organizer=None,
+        start_date="2026-12-10", end_date=None, raw_time_text="08:30 - 09:45",
+        date_evidence="10 December 2026", timezone=label, location=None, online_url=None,
+        deadline_type=None, deadline_date=None, deadline_evidence=None,
+    )
+    checked = validate_extraction({"events": [event]}, body=body)[0]
+    assert checked["timezone"] == label
+    assert checked["_single_day_supported"] is True
+    with_zone = {**event, "raw_time_text": f"08:30 - 09:45 {source_label}"}
+    assert validate_extraction({"events": [with_zone]}, body=body)[0]["raw_time_text"] == with_zone["raw_time_text"]
+    for unsupported in (
+        {"start_date": "2026-12-08", "date_evidence": "8 December 2026"},
+        {"start_date": "2026-11-10", "date_evidence": "10 November 2026"},
+        {"start_date": "2026-12-11"},
+        {"timezone": "+02"},
+        {"timezone": None},
+        {"raw_time_text": "08:30"},
+        {"raw_time_text": "09:45"},
+        {"raw_time_text": "Exhibition Center"},
+        {"raw_time_text": "11:00 - 12:00"},
+        {"raw_time_text": None},
+    ):
+        with pytest.raises(ValueError):
+            validate_extraction({"events": [{**event, **unsupported}]}, body=body)
+    for replacement in ("", f" {label}\ufffd"):
+        without_zone = body.replace(f" {source_label}", replacement)
+        with pytest.raises(ValueError, match="end of the bound event time slot"):
+            validate_extraction({"events": [event]}, body=without_zone)
+        unzoned = {**event, "timezone": None}
+        assert validate_extraction({"events": [unzoned]}, body=without_zone)[0]["timezone"] is None
+    for card in ("# Parent Conference\n\n## Related events\n\n### Water Resilience Workshop",
+                 "# Parent Conference\n\n# Water Resilience Workshop"):
+        under_secondary = body.replace("# Water Resilience Workshop", card, 1)
+        with pytest.raises(ValueError, match="primary H1"):
+            validate_extraction({"events": [event]}, body=under_secondary)
+
+
+@pytest.mark.parametrize("date_label", ("", "Date: "))
+def test_secondary_event_schedule_cannot_reenter_legacy_path_with_a_longer_quote(date_label):
+    date_evidence = f"{date_label}10 December 2026 08:30 - 09:45"
+    body = (
+        "# Main Conference\n\n## Related events\n\n### Water Resilience Workshop session\n\n"
+        f"{date_evidence}\n"
+    )
+    event = _candidate(
+        name="Water Resilience Workshop", event_type="meeting", organizer=None,
+        start_date="2026-12-10", end_date=None, raw_time_text="08:30 - 09:45",
+        date_evidence=date_evidence, location=None, online_url=None,
+        deadline_type=None, deadline_date=None, deadline_evidence=None,
+    )
+    with pytest.raises(ValueError, match="primary H1"):
+        validate_extraction({"events": [event]}, body=body)
+
+
+@pytest.mark.parametrize("date_literal", ("10 December 2026", "December 10, 2026", "10 Dec 2026", "Dec 10, 2026"))
+def test_event_schedule_uses_the_calendar_day_instead_of_clock_numbers(date_literal):
+    evidence = f"{date_literal} | 8:30 - 9:45"
+    body = f"# Water Resilience Workshop\n\n{evidence}\n"
+    event = _candidate(
+        name="Water Resilience Workshop", event_type="meeting", organizer=None,
+        start_date="2026-12-10", end_date=None, raw_time_text="8:30 - 9:45",
+        date_evidence=evidence, location=None, online_url=None,
+        deadline_type=None, deadline_date=None, deadline_evidence=None,
+    )
+    checked = validate_extraction({"events": [event]}, body=body)[0]
+    assert checked["_single_day_supported"] is True
+    assert checked["timezone"] is None
+    same_day = {**event, "end_date": "2026-12-10"}
+    assert validate_extraction({"events": [same_day]}, body=body)[0]["end_date"] == "2026-12-10"
+    for unsupported in (
+        {"start_date": "2026-12-08"},
+        {"start_date": "2026-12-08", "end_date": "2026-12-09"},
+        {"end_date": "2026-12-30"},
+        {"start_date": "2026-12", "date_precision": "month"},
+    ):
+        with pytest.raises(ValueError, match="match the single day"):
+            validate_extraction({"events": [{**event, **unsupported}]}, body=body)
+
+
 def test_source_timezone_label_requires_verbatim_body_evidence():
     candidate = _candidate(
         name="Climate Risk Meeting", organizer="Example", start_date="2027-06-10",

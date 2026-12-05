@@ -21,9 +21,22 @@ from .pdf_pipeline import (
     _write_projection_manifest,
     _active_calendar_ids,
     _approved_snapshot_metadata,
+    activate_intake_projection,
     load_active_projection,
     load_projection_manifest,
 )
+from .prepared_publication import (
+    activate_native_successor,
+    archive_refresh_receipt,
+    check_offline_active_binding,
+    confirm_committed_preparation,
+    has_offline_publication,
+    publication_active_evidence,
+    read_publication_receipt,
+    register_native_successor,
+    verify_confirmed_readiness,
+)
+from .errors import RegistryError
 from .persistent import _file_sha256, _read_only_connection, _validate_database
 from .wiki import render_runtime_registry
 
@@ -399,6 +412,37 @@ def _resolve_items(database: Path, allowlist: list[dict[str, Any]]) -> list[dict
     return resolved
 
 
+def _matches_native_batch(status, metadata):
+    return (status is not None and metadata.get("projection_kind") == "web" and "check_run_id" not in metadata
+            and all(status.get(key) == metadata.get(key)
+                    for key in ("batch_id", "generation_id", "manifest_sha256", "registry_sha256")))
+
+
+def confirm_web_batch(queue, metadata):
+    if "check_run_id" in metadata:
+        return
+    batch_id = metadata["batch_id"]
+    status = _read_status(queue, batch_id)
+    if _matches_native_batch(status, metadata) and not status.get("chat_ready"):
+        atomic_write_json(_status_path(queue, batch_id), {
+            **status, "stage": "chat_ready", "chat_ready": True, "error": None, "updated_at": _now(),
+        })
+
+
+def _confirm_web_publication(queue, registration, metadata):
+    receipt = queue / "public-refresh.json"
+    result = {
+        **registration, "stage": "chat_ready", "status": "chat_ready", "chat_ready": True,
+        "generation_id": metadata["generation_id"], "active_generation": metadata,
+        "active_generation_verified": True, "observed_at": _now(),
+    }
+    if registration.get("stage") == "failed":
+        result["recovered_failure_sha256"] = archive_refresh_receipt(queue, receipt.read_bytes())
+        for key in ("error", "confirmation_error"):
+            result.pop(key, None)
+    atomic_write_json(receipt, result)
+
+
 class WebIngestPipeline:
     """Retryable post-processing for an already persisted and frozen web batch."""
 
@@ -415,6 +459,17 @@ class WebIngestPipeline:
         self.database = _external(database, repository_root)
         self.runtime_wiki_dir = _external(runtime_wiki_dir, repository_root)
         self.reload_chat = reload_chat
+
+    @property
+    def active_pointer(self) -> Path:
+        return self.queue_dir / "active.json"
+
+    @property
+    def pending_pointer(self) -> Path:
+        return self.queue_dir / "pending.json"
+
+    def _active_projection(self):
+        return load_active_projection(self.runtime_wiki_dir, self.active_pointer)
 
     def _save(self, status: dict[str, Any], **changes: Any) -> dict[str, Any]:
         status.update(changes, updated_at=_now())
@@ -433,8 +488,20 @@ class WebIngestPipeline:
             "acquisition_complete": True, "indexed": False, "chat_ready": False,
             "attempts": 0, "error": None, "created_at": _now(), "updated_at": _now(),
         }
+        previous = read_publication_receipt(self.queue_dir)
         if status["chat_ready"]:
-            return status
+            if not has_offline_publication(previous):
+                return status
+            try:
+                _, active = self._active_projection()
+                check_offline_active_binding(previous, active)
+                if active["generation_id"] == status.get("generation_id"):
+                    if not _matches_native_batch(status, active):
+                        raise RuntimeError("completed Web batch differs from the active publication")
+                    verify_confirmed_readiness(self, previous, active)
+                return status
+            except (OSError, RegistryError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                return {**status, "stage": "failed", "chat_ready": False, "error": f"{type(exc).__name__}: {exc}"}
         preflight_web_activation(self.queue_dir, batch_id, self.database)
         request = None
         request_error = None
@@ -445,6 +512,7 @@ class WebIngestPipeline:
                 request_error = exc
         status = self._save(status, stage="processing", attempts=int(status["attempts"]) + 1, error=None)
         (_job_dir(self.queue_dir, batch_id) / "retry.json").unlink(missing_ok=True)
+        registration = None
         try:
             if request_error is not None:
                 raise request_error
@@ -474,9 +542,21 @@ class WebIngestPipeline:
                     if review_dir:
                         prepare_review(self.database,Path(review_dir)/"registry-review")
                     return self._save(status,stage="pending_review",indexed=False,chat_ready=False,pending_review_count=len(set(pending)),error=None)
-            active_generation, active = load_active_projection(
-                self.runtime_wiki_dir, self.queue_dir / "active.json"
-            )
+            active_generation, active = self._active_projection()
+            check_offline_active_binding(previous, active)
+            offline_predecessor = has_offline_publication(previous) or "kb_pages_sha256" in (active or {})
+            if previous.get("offline_adoption") and not previous.get("chat_ready"):
+                raise RuntimeError("an offline publication is awaiting confirmation")
+            prepared = previous.get("prepared_generation") or {}
+            if offline_predecessor and _matches_native_batch(status, prepared) and (
+                    prepared.get("public_registry_revision") == public_revision(self.database)):
+                if active == prepared:
+                    confirm_committed_preparation(self, None, prepared, prepared["public_registry_revision"])
+                else:
+                    activate_native_successor(self, prepared)
+                if not previous.get("chat_ready"):
+                    _confirm_web_publication(self.queue_dir, previous, prepared)
+                return self._save(status, stage="chat_ready", chat_ready=True, error=None)
             active_manifest = load_projection_manifest(active_generation, active)
             web = {
                 item["acquisition_item_id"]: item
@@ -521,7 +601,7 @@ class WebIngestPipeline:
             registry_sha256 = _snapshot_registry(selected_database, snapshot)
             staging = Path(tempfile.mkdtemp(prefix=f".{generation_id}.", dir=generations))
             try:
-                render_runtime_registry(
+                rendered = render_runtime_registry(
                     staging,
                     web_database=snapshot,
                     pdf_database=Path(pdf_registry_snapshot) if pdf_registry_snapshot else None,
@@ -530,6 +610,7 @@ class WebIngestPipeline:
                         "pdf_occurrence_ids": sorted(pdf_ids),
                         "pdf_calendar_occurrence_ids": sorted(calendar_ids),
                     },
+                    fresh_generation=offline_predecessor,
                 )
                 if generation.exists():
                     raise RuntimeError("Wiki generation already exists")
@@ -542,7 +623,9 @@ class WebIngestPipeline:
             manifest_sha256 = _write_projection_manifest(
                 generation, generation_id, web_items=list(web.values()), pdf_occurrence_ids=pdf_ids,
                 pdf_calendar_occurrence_ids=calendar_ids,
+                rendered_pages=rendered if offline_predecessor else None,
             )
+            del rendered
             status = self._save(
                 status, stage="indexed", indexed=True, generation_id=generation_id,
                 registry_sha256=registry_sha256, manifest_sha256=manifest_sha256,
@@ -561,25 +644,25 @@ class WebIngestPipeline:
                 **_approved_snapshot_metadata(self.database, snapshot, registry_sha256),
             }
             self._save(status, stage="activating")
-            atomic_write_json(self.queue_dir / "pending.json", metadata)
-            try:
-                self.reload_chat(generation_id)
-            except Exception:
-                _, activated = load_active_projection(
-                    self.runtime_wiki_dir, self.queue_dir / "active.json"
-                )
-                if activated is None or activated.get("generation_id") != generation_id:
-                    raise
-            finally:
-                try:
-                    pending = json.loads((self.queue_dir / "pending.json").read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    pending = None
-                if isinstance(pending, dict) and pending.get("generation_id") == generation_id:
-                    (self.queue_dir / "pending.json").unlink(missing_ok=True)
-            _, activated = load_active_projection(self.runtime_wiki_dir, self.queue_dir / "active.json")
-            if activated is None or activated.get("generation_id") != generation_id:
-                raise RuntimeError("Chat reload did not activate the requested intake projection")
+            if offline_predecessor:
+                if not metadata.get("public_registry_revision"):
+                    raise RuntimeError("native publication has no approved Registry revision")
+                registration = register_native_successor(self, previous, active, metadata)
+                activate_native_successor(self, metadata)
+                _confirm_web_publication(self.queue_dir, registration, metadata)
+                registration = None
+            else:
+                activate_intake_projection(self, metadata)
             return self._save(status, stage="chat_ready", chat_ready=True, error=None)
         except Exception as exc:
-            return self._save(status, stage="failed", chat_ready=False, error=f"{type(exc).__name__}: {exc}")
+            error = f"{type(exc).__name__}: {exc}"
+            if registration is not None:
+                try:
+                    _, observed = self._active_projection()
+                except (OSError, RuntimeError, ValueError):
+                    observed = None
+                atomic_write_json(self.queue_dir / "public-refresh.json", {
+                    **registration, **publication_active_evidence(registration, observed), "stage": "failed",
+                    "status": "failed", "error": type(exc).__name__, "confirmation_error": error,
+                })
+            return self._save(status, stage="failed", chat_ready=False, error=error)

@@ -56,6 +56,13 @@ be reused, but verification belongs to the specific record and source revision.
 Revised content requires another verification. Matching only a URL is insufficient
 for deduplication or promotion.
 
+An owner review of an IPCC plenary resumption can bind the original TWN link,
+the IPCC Secretariat's schedule archived by WMO and the CMA participant report
+to the same PDF observation. The public record presents the reported Beijing
+calendar days, the literal wording and the original planned interval separately.
+The approval retains the three source captures. Day precision supplies no
+clock time or equivalent UTC end date.
+
 ## Independent paths
 
 | Stage | Meetings / calendar | Ordinary information |

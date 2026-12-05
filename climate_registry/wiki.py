@@ -11,10 +11,12 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable
 
+from climate_monitor.meeting_fields import key_date_label
 from .persistent import _file_sha256, _read_only_connection, _validate_database
 from .capture import article_body_markdown, article_preview
-from .read_api import RegistryReader
-from .information_checks import deduplicate_pdf_occurrences
+from .read_api import RegistryNotFoundError, RegistryReader
+from .meeting_sections import meeting_wiki_section
+from .information_checks import deduplicate_pdf_occurrences, pdf_occurrence_passage_key
 
 
 OccurrenceFilter = Callable[[dict], bool]
@@ -104,13 +106,124 @@ def _registry_article_has_renderable_content(article: dict) -> bool:
     )
 
 
+def public_date(value, precision):
+    if precision == "month" and isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-15", value):
+        return value[:7]
+    return value
+
+
+def public_date_evidence(evidence):
+    if not isinstance(evidence, dict):
+        return evidence
+    precision = evidence.get("source_date_precision", evidence.get("date_precision"))
+    return {key: public_date(value, precision) if key in {"value", "new_value"} else value
+        for key, value in evidence.items()}
+
+
+def public_article_dates(record: dict) -> dict:
+    """Return public date fields without exposing month-midpoint sort keys."""
+    result = dict(record)
+    for field in ("publication_date", "updated_date", "revision_date", "content_date"):
+        evidence = result.get(field + "_evidence")
+        if field + "_evidence" in result:
+            result[field + "_evidence"] = public_date_evidence(result[field + "_evidence"])
+        precision = result.get("content_date_precision") if field == "content_date" else (
+            evidence.get("source_date_precision", evidence.get("date_precision")) if isinstance(evidence, dict) else None)
+        value = result.get(field)
+        display = public_date(value, precision)
+        if display != value:
+            result[field] = display
+            if field == "publication_date" and result.get("date") == value and not result.get("content_date"):
+                result["date"] = display
+            if field == "content_date":
+                for label in ("date", "display_date"):
+                    if result.get(label) == value:
+                        result[label] = display
+    overrides = result.get("manual_date_overrides")
+    if isinstance(overrides, dict):
+        projected = {}
+        for field, decision in overrides.items():
+            if not isinstance(decision, dict):
+                projected[field] = decision
+                continue
+            proof = decision.get("evidence")
+            precision = proof.get("source_date_precision", proof.get("date_precision")) if isinstance(proof, dict) else None
+            updated = dict(decision)
+            # Older decisions do not bind old_value to its own date precision.
+            old = updated.get("old_value")
+            if (field in {"publication_date", "updated_date", "revision_date"}
+                    and isinstance(old, str) and re.fullmatch(r"\d{4}-\d{2}-15", old)):
+                updated.pop("old_value")
+            if "new_value" in updated:
+                updated["new_value"] = public_date(updated["new_value"], precision)
+            if "evidence" in updated:
+                updated["evidence"] = public_date_evidence(proof)
+            if isinstance(updated.get("source_effective"), dict):
+                updated["source_effective"] = public_article_dates(updated["source_effective"])
+            projected[field] = updated
+        result["manual_date_overrides"] = projected
+    bundle = result.get("content_update")
+    if isinstance(bundle, dict) and isinstance(bundle.get("date_evidence"), dict):
+        result["content_update"] = {**bundle, "date_evidence": {
+            field: public_date_evidence(proof) for field, proof in bundle["date_evidence"].items()}}
+    return result
+
+
+def public_http_article_dates(item: dict) -> dict:
+    """Project the supported article and PDF-observation containers only."""
+    result = public_article_dates(item)
+    for key in ("occurrences", "pdf_occurrences", "appearances"):
+        if isinstance(result.get(key), list):
+            result[key] = [public_http_article_dates(row) if isinstance(row, dict) else row for row in result[key]]
+    if isinstance(result.get("latest_occurrence"), dict):
+        result["latest_occurrence"] = public_http_article_dates(result["latest_occurrence"])
+    reviewed = result.get("reviewed_pdf_source_dates")
+    if isinstance(reviewed, dict) and isinstance(reviewed.get("occurrences"), dict):
+        result["reviewed_pdf_source_dates"] = {**reviewed, "occurrences": {
+            key: public_http_article_dates(row) if isinstance(row, dict) else row
+            for key, row in reviewed["occurrences"].items()}}
+    return result
+
+
+def public_article_markdown(markdown: str, *, strip_metadata: bool = False) -> str:
+    """Remove generated month sort metadata without changing other date facts."""
+    sections = markdown.split("\n\n---\n\n## Activated intake projection\n\n")
+    output = []
+    for section in sections:
+        metadata = re.search(r"(?m)^Content date metadata: (\{[^\n]+\})$", section)
+        try:
+            data = json.loads(metadata.group(1)) if metadata else {}
+        except (ValueError, TypeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        month_value = data.get("content_date") if data.get("content_date_precision") == "month" else None
+        lines = []
+        for line in section.split("\n"):
+            if line.startswith("Content date metadata: ") and (strip_metadata or data.get("content_date_precision") == "month"):
+                continue
+            if month_value and line == "Content sort date: " + str(month_value):
+                continue
+            line = re.sub(r" \(normalized to \d{4}-\d{2}-15 for sorting\)", "", line)
+            if month_value and line.startswith("Current content date:"):
+                line = line.replace(str(month_value), str(month_value)[:7])
+            evidence = data.get("content_date_evidence") or {}
+            if (month_value and data.get("content_date_basis") == "publication_date"
+                    and isinstance(evidence, dict) and evidence.get("source_date_precision") == "month"
+                    and line == "Publication date: " + str(month_value)):
+                line = "Publication date: " + (evidence.get("text") or str(month_value)[:7])
+            lines.append(line)
+        output.append("\n".join(lines))
+    return "\n\n---\n\n## Activated intake projection\n\n".join(output)
+
+
 def _article_date_text(value, evidence: dict | None = None) -> str:
     evidence = evidence or {}
     if (evidence.get("date_normalization") == "month_midpoint"
             and evidence.get("source_date_precision") == "month"):
         source_text = evidence.get("text") or evidence.get("date_text")
-        if source_text:
-            return f"{source_text} (normalized to {value} for sorting)" + (" (human override)" if evidence.get("authority") == "human_override" else "")
+        if source_text or value:
+            return str(source_text or value[:7]) + (" (human override)" if evidence.get("authority") == "human_override" else "")
     return str(value) + (" (human override)" if evidence.get("authority") == "human_override" else "")
 
 
@@ -121,6 +234,24 @@ def _reviewed_date_text(record: dict, field: str) -> str | None:
             {"article_publication_date_only", "article_date_fields_only"}):
         return None
     return _article_date_text(value, record.get(field + "_evidence"))
+
+
+def _content_date_blocks(article: dict) -> list[str]:
+    blocks = []
+    if article.get("content_date"):
+        if article.get("content_date_precision") != "month":
+            blocks.append(f"Content sort date: {article['content_date']}")
+        evidence = article.get("content_date_evidence") or {}
+        if article.get("content_date_precision") == "month" and not evidence:
+            evidence = {"source_date_precision": "month", "date_normalization": "month_midpoint"}
+        blocks.append(f"Current content date: {article['content_date_label']}: " + _article_date_text(
+            article["content_date"], evidence))
+        blocks.append(f"Content date basis: {article['content_date_basis']}; authority: {article['content_date_authority']}")
+    if "content_date_basis" in article:
+        blocks.append("Content date metadata: " + json.dumps({key: article.get(key) for key in
+            ("content_date", "content_date_basis", "content_date_label", "content_date_authority", "content_date_precision", "content_date_normalization",
+             "content_date_evidence", "published_candidate_sha256", "content_version_id")}, ensure_ascii=False))
+    return blocks
 
 
 def _render_registry_article(article: dict) -> str | None:
@@ -168,15 +299,7 @@ def _render_registry_article(article: dict) -> str | None:
         blocks.append(f"Report date: {article['report_date']} (article publication date unconfirmed)")
     if article.get("collected_at"):
         blocks.append(f"Collected at: {article['collected_at']}")
-    if article.get("content_date"):
-        blocks.append(f"Content sort date: {article['content_date']}")
-        blocks.append(f"Current content date: {article['content_date_label']}: " + _article_date_text(
-            article["content_date"], article.get("content_date_evidence")))
-        blocks.append(f"Content date basis: {article['content_date_basis']}; authority: {article['content_date_authority']}")
-    if "content_date_basis" in article:
-        blocks.append("Content date metadata: " + json.dumps({key: article.get(key) for key in
-            ("content_date", "content_date_basis", "content_date_label", "content_date_authority", "content_date_precision", "content_date_normalization",
-             "content_date_evidence", "published_candidate_sha256", "content_version_id")}, ensure_ascii=False))
+    blocks.extend(_content_date_blocks(article))
     if article.get("content_update"):
         blocks.append(f"Content version: {article['content_update']['content_version_id']}")
         blocks.append("Change note: " + article["content_update"]["change_note"])
@@ -347,25 +470,34 @@ def _registry_source_observation_occurrences(items: list[dict]) -> list[dict]:
          if occurrence.get("summary")],
         key=lambda occurrence: (occurrence.get("imported_at") or "", occurrence["occurrence_id"]),
     )
-    return deduplicate_pdf_occurrences(occurrences, preserve_first_identity=True)
+    return deduplicate_pdf_occurrences(occurrences, preserve_page_identity=True)
+
+
+def _registry_source_observation_page_name(occurrence: dict) -> str:
+    identity = occurrence.get("display_occurrence_id") or occurrence["occurrence_id"]
+    name = f"registry-source-observation-{identity}.md"
+    if not re.fullmatch(r"registry-source-observation-[A-Za-z0-9_-]+\.md", name):
+        raise ValueError("invalid PDF observation page identity")
+    return name
 
 
 def _registry_source_observation_page_names(items: list[dict]) -> set[str]:
-    names = set()
-    for occurrence in _registry_source_observation_occurrences(items):
-        name = f"registry-source-observation-{occurrence['occurrence_id']}.md"
-        if not re.fullmatch(r"registry-source-observation-[A-Za-z0-9_-]+\.md", name):
-            raise ValueError("invalid PDF observation page identity")
-        names.add(name)
-    return names
+    return {_registry_source_observation_page_name(occurrence)
+        for occurrence in _registry_source_observation_occurrences(items)}
 
 
-def _registry_source_observation_pages(items: list[dict]) -> dict[str, str]:
+def _registry_source_observation_pages(items: list[dict], *, reader: RegistryReader | None = None) -> dict[str, str]:
     pages = {}
+    from .article_dates import pdf_occurrence_content_date
+    if reader is not None:
+        items = [reader.pdf_article_source_dates(article) for article in items]
+    reviewed_dates = {}
+    for article in items:
+        for occurrence in article.get("occurrences", []):
+            if scoped := pdf_occurrence_content_date(article, occurrence):
+                reviewed_dates[occurrence["occurrence_id"]] = scoped
     for occurrence in _registry_source_observation_occurrences(items):
-        name = f"registry-source-observation-{occurrence['occurrence_id']}.md"
-        if not re.fullmatch(r"registry-source-observation-[A-Za-z0-9_-]+\.md", name):
-            raise ValueError("invalid PDF observation page identity")
+        name = _registry_source_observation_page_name(occurrence)
         title = (occurrence.get("report_fields") or {}).get("title") or _pinned_pdf_title(
             [occurrence], "PDF source observation"
         )
@@ -380,9 +512,10 @@ def _registry_source_observation_pages(items: list[dict]) -> dict[str, str]:
             ("updated_date", "Source updated date"),
             ("revision_date", "Source version revised date"),
         )
+        reviewed = reviewed_dates.get(occurrence["occurrence_id"])
         rendered_dates = []
         for field, label in date_labels:
-            value = _reviewed_date_text(occurrence, field)
+            value = _reviewed_date_text(reviewed[0] if reviewed else occurrence, field)
             if value:
                 rendered_dates.append(f"{label}: {value}")
         if not any(line.startswith("Source publication date:") for line in rendered_dates):
@@ -391,6 +524,8 @@ def _registry_source_observation_pages(items: list[dict]) -> dict[str, str]:
                 rendered_dates.insert(0, "Source publication date: " + legacy_publication_date)
         if rendered_dates:
             blocks.extend([*rendered_dates, ""])
+        if reviewed and reviewed[1]["content_date"]:
+            blocks.extend([*_content_date_blocks({**reviewed[0], **reviewed[1]}), ""])
         blocks += [
             "Approved reviewed summary." if occurrence.get("display_summary") else
             "Owner-agent source-supported public summary; independently reviewed. Original PDF claims retain their separate disposition." if occurrence.get("owner_agent_verification") else
@@ -407,8 +542,8 @@ def _registry_source_observation_pages(items: list[dict]) -> dict[str, str]:
     return dict(sorted(pages.items()))
 
 
-def _render_registry_source_observations(items: list[dict]) -> str | None:
-    pages = _registry_source_observation_pages(items)
+def _render_registry_source_observations(items: list[dict], *, reader: RegistryReader | None = None) -> str | None:
+    pages = _registry_source_observation_pages(items, reader=reader)
     if not pages:
         return None
     blocks = ["# Registry report source observations", "",
@@ -420,7 +555,29 @@ def _render_registry_source_observations(items: list[dict]) -> str | None:
 
 
 def _meeting_date_text(item, missing):
+    if session := (item.get("owner_agent_verification") or {}).get("actual_session"):
+        return "\n".join((
+            f"Actual dates (Beijing time, day precision): {item['start_date']} to {item['end_date']}",
+            f"Source wording: {item['raw_date']}",
+            f"Original planned dates: {session['planned_start_date']} to {session['planned_end_date']}"
+            f" ([official schedule]({session['planned_source_url']}))",
+        ))
+    if label := key_date_label(item):
+        from climate_monitor.meeting_fields import deadline_derivation_text
+        date = item.get("start_date") or item.get("deadline_date")
+        source = item.get("raw_date")
+        derivation = deadline_derivation_text(item)
+        return "\n".join(filter(None, (f"{label}: {date}", "Date precision: day",
+            f"Source wording: {source}" if source else None,
+            f"Derivation: {derivation}. [Official session schedule]({item['deadline_derivation']['anchor_url']})"
+                if derivation else None)))
     if item.get("raw_date"):
+        if ("\n" in str(item["raw_date"]) and item.get("verification_status") == "verified"
+                and item.get("date_precision") == "day" and item.get("start_date")):
+            interval = str(item["start_date"])
+            if item.get("end_date"):
+                interval += " to " + str(item["end_date"])
+            return "Date(s): " + interval + "\n" + str(item["raw_date"])
         return str(item["raw_date"])
     dates = []
     if item.get("start_date"):
@@ -446,8 +603,9 @@ def _render_registry_meetings(meetings: list[dict]) -> str | None:
         return (["PDF observation: " + str(summary)] if summary else []) + [_citation(observation)]
     blocks = ["# Meetings and key dates", ""]
     for item in meetings:
+        start = len(blocks)
         if item.get("origin") == "pdf_import":
-            blocks += ["## " + str(item.get("name") or "Key date"), _meeting_date_text(item, "Date not provided"),
+            blocks += ["## " + " ".join(str(item.get("name") or "Key date").split()), _meeting_date_text(item, "Date not provided"),
                 "Provenance: PDF observed record; " + item.get("verification_status", "unchecked")]
             if item.get("owner_agent_verification"):
                 blocks.append("Public facts: owner-agent source verification; independently reviewed. Original PDF claims retain their separate disposition.")
@@ -464,7 +622,7 @@ def _render_registry_meetings(meetings: list[dict]) -> str | None:
                 blocks += observation_blocks(observation)
             blocks.append("")
         else:
-            blocks += ["## " + item["name"], "Date(s): " + str(item.get("start_date") or item.get("raw_time_text") or "Unknown"),
+            blocks += ["## " + " ".join(item["name"].split()), "Date(s): " + str(item.get("start_date") or item.get("raw_time_text") or "Unknown"),
                 item.get("relevance_reason") or "", "Status: " + str(item.get("status") or "Unknown")]
             if item.get("authority") == "human_override":
                 blocks.append("Date authority: human_override; source not verified; instruction reference: " + item["instruction_reference"])
@@ -488,7 +646,12 @@ def _render_registry_meetings(meetings: list[dict]) -> str | None:
             for observation in item.get("pdf_observations", []):
                 blocks += observation_blocks(observation)
             blocks.append("")
-    return "\n".join(blocks).rstrip("\n") + "\n"
+        reference = item.get("record_reference")
+        serving_id = item.get("pdf_event_id") or item.get("event_id")
+        if reference and reference["entity_id"] != serving_id:
+            reference = None
+        blocks[start:] = [*meeting_wiki_section(blocks[start], blocks[start + 1:-1], reference), ""]
+    return "\n".join(blocks).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
 
 
 def _registry_report_markdown(report_date: str, filename: str, report_sha256: str,
@@ -667,11 +830,8 @@ def render_registry_page(database: Path, page: str, *, reader: RegistryReader, s
             return None
         try:
             article = reader.pdf_article(row[0])
-        except Exception as exc:
-            from .read_api import RegistryNotFoundError
-            if isinstance(exc, RegistryNotFoundError):
-                return None
-            raise
+        except RegistryNotFoundError:
+            return None
         target = next((item for item in article.get("occurrences", []) if item.get("occurrence_id") == occurrence_id), None)
         if target is None:
             return None
@@ -699,10 +859,8 @@ def render_registry_page(database: Path, page: str, *, reader: RegistryReader, s
             "article": core_ids, "pdf_article": related_ids,
         })
         related_occurrences = []
-        target_key = (target.get("source_document_sha256"), target.get("page"),
-            " ".join((target.get("summary") or "").split()))
-        from climate_monitor.dedupe import canonical_url
-        target_key += (canonical_url(target.get("raw_url") or ""),)
+        related_articles = {}
+        target_key = pdf_occurrence_passage_key(target)
         wanted_ids = {item["occurrence_id"] for item in related}
         for identity in sorted(related_ids):
             owner = next((snapshot for (kind, _), snapshot in candidates.items() if kind == "article"
@@ -711,25 +869,26 @@ def render_registry_page(database: Path, page: str, *, reader: RegistryReader, s
             if snapshot is None:
                 continue
             scoped = snapshot if snapshot.get("entity_id") == identity else {**snapshot, "entity_id": identity}
-            for occurrence in reader._pdf_occurrences_from_snapshot(scoped):
+            try:
+                related_article = reader.pdf_article_source_dates(reader._pdf_article_from_snapshot(scoped))
+            except RegistryNotFoundError:
+                continue
+            related_articles[identity] = related_article
+            for occurrence in related_article["occurrences"]:
                 if occurrence.get("occurrence_id") not in wanted_ids:
                     continue
-                key = (occurrence.get("source_document_sha256"), occurrence.get("page"),
-                    " ".join((occurrence.get("summary") or "").split()),
-                    canonical_url(occurrence.get("raw_url") or ""))
-                if key == target_key:
+                if pdf_occurrence_passage_key(occurrence) == target_key:
                     related_occurrences.append(occurrence)
         related_occurrences.sort(key=lambda item: (item.get("imported_at") or "", item.get("occurrence_id") or ""))
-        from .information_checks import deduplicate_pdf_occurrences
-        winners = deduplicate_pdf_occurrences(related_occurrences, preserve_first_identity=True)
-        winner = next((item for item in winners if item.get("occurrence_id") == occurrence_id), None)
+        winners = deduplicate_pdf_occurrences(related_occurrences, preserve_page_identity=True)
+        winner = next((item for item in winners if _registry_source_observation_page_name(item) == page), None)
         if winner is None:
             return None
-        article["occurrences"] = [winner]
-        return _registry_source_observation_pages([article]).get(page)
+        article_id = next(item["article_id"] for item in related if item["occurrence_id"] == winner["occurrence_id"])
+        return _registry_source_observation_pages([{**related_articles[article_id], "occurrences": [winner]}]).get(page)
     if page == "registry-source-observations.md":
         items = reader.pdf_articles_all(include_linked=False)
-        return _render_registry_source_observations(items)
+        return _render_registry_source_observations(items, reader=reader)
     if page == "registry-meetings.md":
         return _render_registry_meetings(reader.meetings_all(base_date="1900-01-01"))
     match = re.fullmatch(r"climate-monitor-(\d{4}-\d{2}-\d{2})\.md", page)
@@ -880,8 +1039,9 @@ def render_runtime_registry(
     web_database: Path | None,
     pdf_database: Path | None,
     manifest: dict[str, Any],
+    fresh_generation: bool = False,
 ) -> dict[str, str]:
-    """Render only identities pinned by one validated active intake manifest."""
+    """Render the intake projection, returning the planned pages for a fresh directory."""
     wiki_dir.mkdir(parents=True, exist_ok=True)
     canonical = web_database or pdf_database
     schema_version = None
@@ -889,6 +1049,8 @@ def render_runtime_registry(
         with RegistryReader(canonical, repository_root=Path(__file__).resolve().parents[1], public=False).connect() as connection:
             schema_version = connection.execute("PRAGMA user_version").fetchone()[0]
     if schema_version is not None and schema_version >= 21:
+        if fresh_generation:
+            return _registry_pages(canonical, wiki_dir, return_contents=True)
         _registry_pages(canonical, wiki_dir)
         return {path.name: path.read_text(encoding="utf-8") for path in wiki_dir.glob("*.md")}
     articles: dict[str, dict[str, Any]] = {}
@@ -976,7 +1138,7 @@ def render_runtime_registry(
             detail["title"] = _pinned_pdf_title(
                 detail["occurrences"], detail["canonical_url"]
             )
-            source_observations.append(detail)
+            source_observations.append(pdf_reader.pdf_article_source_dates(detail))
 
     pages: dict[str, str] = {}
     for article_id, article in sorted(articles.items()):
@@ -998,9 +1160,10 @@ def render_runtime_registry(
         blocks = ["# Meetings and key dates", ""]
         for item in records:
             candidate = item.get("collected_candidate") or {}
+            date_text = _meeting_date_text(item, "Not provided")
             blocks.extend([f"## {item['name']}", _citation(item),
                 "PDF calendar observation: " + item["occurrence_id"],
-                "Date(s): " + _meeting_date_text(item, "Not provided"),
+                date_text if key_date_label(item) else "Date(s): " + date_text,
                 "Host: " + str(item.get("organizer") or "Not provided"),
                 "Relevance (PDF author): " + str(item.get("relevance_reason") or "Not provided"),
                 "Verification: " + item["verification_status"],
@@ -1023,6 +1186,7 @@ def _registry_pages_read(
     *,
     occurrence_filter: OccurrenceFilter | None = None,
     reader: RegistryReader | None = None,
+    return_contents: bool = False,
 ) -> dict[str, str]:
     reader = reader or RegistryReader(database, repository_root=Path(__file__).resolve().parents[1])
     pages: dict[str, str] = _adopted_original_pages(reader)
@@ -1045,7 +1209,8 @@ def _registry_pages_read(
                         rendered += "\nUpdated (source observation): " + observed_date + "\n"
                     pages[f"article-{article['article_id']}.md"] = rendered
             pdf_items = reader.pdf_articles_all(include_linked=False)
-            pdf_items = [{**item, "occurrences": _filtered(item.get("occurrences", []), occurrence_filter)} for item in pdf_items]
+            pdf_items = [reader.pdf_article_source_dates({**item,
+                "occurrences": _filtered(item.get("occurrences", []), occurrence_filter)}) for item in pdf_items]
             pages.update(_registry_source_observation_pages(pdf_items))
             rendered_sources = _render_registry_source_observations(pdf_items)
             if rendered_sources:
@@ -1104,7 +1269,7 @@ def _registry_pages_read(
         for item in payload["items"]:
             article = reader.pdf_article(item["article_id"])
             article["occurrences"] = _filtered(article.get("occurrences", []), occurrence_filter)
-            pdf_items.append(article)
+            pdf_items.append(reader.pdf_article_source_dates(article))
         if page >= payload["pagination"]["pages"]:
             break
         page += 1
@@ -1146,13 +1311,14 @@ def _registry_pages_read(
     if not rendered and source_only.exists():
         source_only.unlink()
         states[source_only.name] = "deleted"
-    return states
+    return pages if return_contents else states
 
 
 
-def _registry_pages(database, wiki_dir, *, occurrence_filter=None):
+def _registry_pages(database, wiki_dir, *, occurrence_filter=None, return_contents=False):
     with RegistryReader(database, repository_root=Path(__file__).resolve().parents[1]).public_snapshot() as reader:
-        return _registry_pages_read(database, wiki_dir, occurrence_filter=occurrence_filter, reader=reader)
+        return _registry_pages_read(database, wiki_dir, occurrence_filter=occurrence_filter, reader=reader,
+            return_contents=return_contents)
 
 def sync_registry_wiki(
     database: Path,

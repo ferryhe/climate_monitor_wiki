@@ -57,14 +57,14 @@ assert.deepEqual(appearances.children.map(text), [
   'climate.pdf · page 22 Open original source',
   'climate.pdf · page 22 Open original source',
   'page 3',
-  'climate.pdf · page 4 Report date 2026-01-10 · Publication date 2026-01-15 · Updated 2026-02-10 · Version revised February 2026 (normalized to 2026-02-15 for sorting)',
+  'climate.pdf · page 4 Report date 2026-01-10 · Publication date 2026-01-15 · Updated 2026-02-10 · Version revised February 2026',
 ]);
 assert.equal(appearances.children[0].children[1].href, 'https://example.org/a');
 const registryPdfHistory = { children: [], append(...items) { this.children.push(...items); } };
 context.appendRegistryPdfOccurrences(registryPdfHistory, { occurrences: [{ source_document: 'climate.pdf', page: 4,
   report_date: '2026-01-10', publication_date: '2026-01-15', updated_date: '2026-02-10', revision_date: '2026-02-15',
   revision_date_evidence: { text: 'February 2026', source_date_precision: 'month', date_normalization: 'month_midpoint' } }] });
-assert.match(text(registryPdfHistory), /Report date 2026-01-10 · Publication date 2026-01-15 · Updated 2026-02-10 · Version revised February 2026 \(normalized to 2026-02-15 for sorting\)/);
+assert.match(text(registryPdfHistory), /Report date 2026-01-10 · Publication date 2026-01-15 · Updated 2026-02-10 · Version revised February 2026/);
 assert.doesNotMatch(source.match(/async function loadRegistryArticle\([\s\S]*?\n\}/)?.[0] || '',
   /appendRegistryPdfOccurrences|supporting_excerpt/);
 
@@ -101,10 +101,10 @@ assert.equal(rootTags(enrichment, 'Keywords').length, 1);
 const monthOnlyPdf = { ...reviewedPdf, publication_date: '2026-09-15',
   publication_date_evidence: { text: 'Sep 2026', source_date_precision: 'month', date_normalization: 'month_midpoint' } };
 assert.equal(context.registryArticleDateSummary(monthOnlyPdf),
-  'Published Sep 2026 (normalized to 2026-09-15 for sorting) · Updated 2026-02-10 · Version revised 2026-02');
+  'Published Sep 2026 · Updated 2026-02-10 · Version revised 2026-02');
 context.registryFetch = async () => monthOnlyPdf;
 await context.loadRegistryArticle('month-only-pdf', 'pdf');
-assert.match(text(articleMeta), /Publication date Sep 2026 \(normalized to 2026-09-15 for sorting\)/);
+assert.match(text(articleMeta), /Publication date Sep 2026/);
 
 enrichment.replaceChildren();
 context.registryFetch = async () => ({ ...reviewedPdf, categories: ['Adaptation & Resilience'], keywords: [],
