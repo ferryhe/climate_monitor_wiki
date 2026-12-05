@@ -916,7 +916,7 @@ def _article_sort_gaps(target, observed):
 def _retrieval_page(page, content):
     if content is not None and Path(page).name.startswith(("article-", "pdf-article-", "registry-source-observation-")):
         from .wiki import public_article_markdown
-        return public_article_markdown(content)
+        return public_article_markdown(content, strip_metadata=True)
     return content
 
 

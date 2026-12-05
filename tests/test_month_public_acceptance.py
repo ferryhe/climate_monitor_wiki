@@ -1,4 +1,20 @@
 from climate_registry.acceptance import _retrieval_dates
+
+
+def test_public_projection_preserves_legacy_string_date_evidence():
+    from climate_registry.wiki import public_http_article_dates
+    article = {"occurrences": [{"publication_date": "2026-07-15", "publication_date_evidence": "legacy evidence"}]}
+    assert public_http_article_dates(article) == article
+
+
+def test_public_markdown_preserves_non_month_metadata():
+    import json
+    from climate_registry.wiki import public_article_markdown
+    for precision, value in (("day", "2026-07-15"), ("unknown", None)):
+        metadata = {"content_date": value, "content_date_precision": precision}
+        page = "# Article\n\nContent date metadata: " + json.dumps(metadata) + "\n"
+        assert public_article_markdown(page) == page
+        assert "Content date metadata:" not in public_article_markdown(page, strip_metadata=True)
 from climate_registry.wiki import public_article_dates
 
 

@@ -124,10 +124,11 @@ def public_article_dates(record: dict) -> dict:
     """Return public date fields without exposing month-midpoint sort keys."""
     result = dict(record)
     for field in ("publication_date", "updated_date", "revision_date", "content_date"):
-        evidence = result.get(field + "_evidence") or {}
+        evidence = result.get(field + "_evidence")
         if field + "_evidence" in result:
             result[field + "_evidence"] = public_date_evidence(result[field + "_evidence"])
-        precision = result.get("content_date_precision") if field == "content_date" else evidence.get("source_date_precision", evidence.get("date_precision"))
+        precision = result.get("content_date_precision") if field == "content_date" else (
+            evidence.get("source_date_precision", evidence.get("date_precision")) if isinstance(evidence, dict) else None)
         value = result.get(field)
         display = public_date(value, precision)
         if display != value:
@@ -184,7 +185,7 @@ def public_http_article_dates(item: dict) -> dict:
     return result
 
 
-def public_article_markdown(markdown: str) -> str:
+def public_article_markdown(markdown: str, *, strip_metadata: bool = False) -> str:
     """Remove generated month sort metadata without changing other date facts."""
     sections = markdown.split("\n\n---\n\n## Activated intake projection\n\n")
     output = []
@@ -199,7 +200,7 @@ def public_article_markdown(markdown: str) -> str:
         month_value = data.get("content_date") if data.get("content_date_precision") == "month" else None
         lines = []
         for line in section.split("\n"):
-            if line.startswith("Content date metadata: "):
+            if line.startswith("Content date metadata: ") and (strip_metadata or data.get("content_date_precision") == "month"):
                 continue
             if month_value and line == "Content sort date: " + str(month_value):
                 continue

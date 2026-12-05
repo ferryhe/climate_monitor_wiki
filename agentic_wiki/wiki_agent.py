@@ -1117,12 +1117,12 @@ class WikiKnowledgeBase:
                 if len(parts) > 1:
                     doc.layers = [self._document_from_markdown(self.wiki_dir / doc.file, part, "wiki", path_root="wiki") for part in parts]
                     for layer in doc.layers:
-                        layer.markdown = public_article_markdown(layer.markdown)
+                        layer.markdown = public_article_markdown(layer.markdown, strip_metadata=True)
                         layer.text = _strip_markdown(layer.markdown)
                         layer.words = len(_tokens(layer.text))
                     doc.date = doc.layers[-1].date
                     doc.date_metadata = doc.layers[-1].date_metadata
-                doc.markdown = public_article_markdown(doc.markdown)
+                doc.markdown = public_article_markdown(doc.markdown, strip_metadata=True)
                 doc.text = _strip_markdown(doc.markdown)
                 doc.words = len(_tokens(doc.text))
         self._approved_dates = pages is not None and self.public_registry_revision is not None
