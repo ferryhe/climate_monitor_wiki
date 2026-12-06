@@ -1095,7 +1095,7 @@ def _native_day_schedule_evidence(original, fields, evidence, text):
             and bool(re.fullmatch(r"Location:?[ \t]*\r?\n\s*" + re.escape(excerpt), location_context, re.I)))
 
 
-def _native_meeting_schedule_evidence(target, fields, evidence, capture):
+def _native_meeting_schedule_evidence(target, fields, evidence, capture, *, venue_withheld):
     from climate_monitor.meetings import _heading_schedule, _schedule_day, _schedule_timezone
 
     binding = target.get("source_binding")
@@ -1109,18 +1109,20 @@ def _native_meeting_schedule_evidence(target, fields, evidence, capture):
     location_proof = evidence.get("location")
     type_proof = evidence.get("event_type")
     status_proof = evidence.get("status")
-    if (not all(isinstance(value, dict) for value in (binding, date_proof, location_proof, type_proof, status_proof))
+    if (not all(isinstance(value, dict) for value in (binding, date_proof, type_proof, status_proof))
             or binding.get("content_sha256") != capture["sha256"]
             or binding.get("source_url") != capture["final_url"]
             or name != target["fields"].get("name") or day != target["fields"].get("start_date")
-            or fields.get("date_precision") != "day" or not all(map(_nonempty, (name, day, location)))):
+            or fields.get("date_precision") != "day" or not all(map(_nonempty, (name, day)))):
+        return False
+    if not venue_withheld and (not _nonempty(location) or not isinstance(location_proof, dict)):
         return False
     if time is None:
-        return _native_day_schedule_evidence(target["fields"], fields, evidence, text)
+        return not venue_withheld and _native_day_schedule_evidence(target["fields"], fields, evidence, text)
     if not _nonempty(time) or not isinstance(time_proof, dict):
         return False
-    date_excerpt, time_excerpt, location_excerpt = (proof.get("excerpt") for proof in (date_proof, time_proof, location_proof))
-    if not all(map(_nonempty, (date_excerpt, time_excerpt, location_excerpt))) or time not in time_excerpt:
+    date_excerpt, time_excerpt = date_proof.get("excerpt"), time_proof.get("excerpt")
+    if not all(map(_nonempty, (date_excerpt, time_excerpt))) or time not in time_excerpt:
         return False
     context = type_proof.get("record_context")
     excerpts = type_proof.get("excerpt"), status_proof.get("excerpt")
@@ -1167,8 +1169,12 @@ def _native_meeting_schedule_evidence(target, fields, evidence, capture):
         after_schedule = after_schedule[2:]
     else:
         return False
-    if not venue or location not in {venue, venue.splitlines()[0]} or location_excerpt not in venue:
+    if not venue:
         return False
+    if not venue_withheld:
+        location_excerpt = location_proof.get("excerpt")
+        if not _nonempty(location_excerpt) or location not in {venue, venue.splitlines()[0]} or location_excerpt not in venue:
+            return False
 
     # The independent review assesses the meaning and any conflict in the complete capture.
     return all(any(excerpt in paragraph for paragraph in after_schedule) for excerpt in excerpts)
@@ -1402,11 +1408,12 @@ def validate_observation(target, entry, *, publication_date_only=False, date_fie
     review_schedule = "schedule_review" in entry
     if review_schedule:
         proposal = entry["schedule_review"]
+        venue_withheld = "location" not in fields and comparisons.get("location", {}).get("status") == "conflict"
         if (target["entity_kind"] != "meeting" or kind != "meetings"
                 or fields.get("event_type") != "meeting" or fields.get("status") != "scheduled"
                 or not isinstance(proposal, dict) or set(proposal) != {"basis", "reason"}
                 or proposal["basis"] != SCHEDULE_REVIEW_BASIS or not _nonempty(proposal["reason"])
-                or not _native_meeting_schedule_evidence(target, fields, evidence, capture)):
+                or not _native_meeting_schedule_evidence(target, fields, evidence, capture, venue_withheld=venue_withheld)):
             raise ValueError("schedule review needs the exact native event, source and published schedule")
     for key, value in fields.items():
         proof = evidence[key]

@@ -2365,6 +2365,122 @@ def test_native_schedule_needs_exact_independent_decisions(tmp_path, announcemen
 
 
 @pytest.mark.skipif(__import__('os').name == 'nt', reason='Existing native meeting fixture imports POSIX API management')
+def test_native_schedule_publishes_only_reviewed_fields_when_venue_conflicts(tmp_path, monkeypatch):
+    import api_server
+    from fastapi.testclient import TestClient
+    from climate_monitor.meeting_fields import merge_meeting_observations
+    from climate_monitor.meetings import process_batch
+    from climate_registry.acquisition import store_acquisition_batch
+    from climate_registry.content_enrichment import bind_current_body
+    from climate_registry.information_checks import _writer
+    from climate_registry.owner_checks import SCHEDULE_REVIEW_BASIS, prepare_owner_checks
+    from climate_registry.publication import migrate_publication, snapshot_entity, stage_snapshot
+    from test_issue136_meetings import _candidate, _database as native_database, _stored_batch, _stored_item
+
+    url = ("https://www.ngfs.net/en/news/un-water-conference-water-resilience-economic-and-"
+           "financial-imperative-risk-assessment-action-ngfs")
+    name = ("UN Water Conference - Water Resilience as an Economic and Financial Imperative: "
+            "From Risk Assessment to Action (NGFS, ECB, CBUAE, OECD)")
+    day, clock, room = "10 December 2026", "8:30 - 9:45", "Abu Dhabi National Exhibition Center (ADNEC), Special Events Room 2"
+    organizers = ("Network for Greening the Financial System (NGFS), alongside the European Central Bank (ECB), "
+                  "the Central Bank of the UAE (CBUAE), and the Organisation for Economic Co-operation and Development (OECD)")
+    announcement = "will host a side-event"
+    body = (f"# {name}\n\nPublished on 10th of November 2026\n\n{day} | {clock} | {room}\n\n"
+            "The 2026 United Nations Water Conference will be held from 8-10 December 2026.\n\n"
+            f"On this occasion, the {organizers} {announcement} on water-related financial risks.")
+    database = native_database(tmp_path, [])
+    migrate_publication(database, tmp_path / "backups", apply=True)
+    observed = "2026-11-10T00:00:00Z"
+    store_acquisition_batch(database, _stored_batch("u39", observed[:10], observed, _stored_item(url, body, observed)))
+    candidate = _candidate(name=name, event_type="meeting", start_date="2026-12-10", date_evidence=day,
+        location=room, organizer=organizers, raw_time_text=clock, end_date=None, online_url=None,
+        deadline_type=None, deadline_date=None, deadline_evidence=None, relevance_reason=None)
+    extracted = process_batch(database, "u39", prompt_text="fixture", prompt_version="v1", provider="fixture",
+        model="fixture", extractor=lambda request: {"events": [candidate]})
+    assert extracted["status"] == "succeeded", extracted
+    with sqlite3.connect(database) as db:
+        event, source, article_id, original = db.execute(
+            "SELECT event_id,event_source_id,article_id,candidate_json FROM climate_event_sources").fetchone()
+    fields = {"name": name, "event_type": "meeting", "status": "scheduled", "raw_date": day, "start_date": "2026-12-10",
+        "date_precision": "day", "raw_time_text": clock, "organizer": organizers}
+    manifest = _manifest(database, kind="meeting", identity=event, occurrence=source, fields=fields, body=body)
+    with _writer(database) as db:
+        article = snapshot_entity(db, "article", article_id)
+        bind_current_body(article)
+        stage_snapshot(db, article)
+    manifest["checked_at"] = "2026-12-05T23:00:00Z"
+    entry = manifest["observations"][0]
+    entry["capture"]["captured_at"] = "2026-12-05T22:59:00Z"
+    entry["original_comparisons"] = {key: {"status": "conflict" if key == "location" else "supported" if key in fields else "missing"}
+        for key in entry["original_comparisons"]}
+    assert entry["target"]["fields"]["location"] == room and entry["excluded_fields"] == ["location", "source_urls"]
+    entry["schedule_review"] = {"basis": SCHEDULE_REVIEW_BASIS, "reason": "The side-event slot is explicit and venue sources disagree."}
+    for key in ("event_type", "status"):
+        entry["field_evidence"][key].update(excerpt=announcement, record_context=body)
+    for key in ("start_date", "date_precision"):
+        entry["field_evidence"][key]["excerpt"] = day
+
+    root = tmp_path / "runs"
+    before = database.read_bytes()
+    prepared = prepare_owner_checks(database, [manifest], root=root)
+    assert prepared["ready"] == [manifest], prepared["invalid"] or prepared["held"]
+    other_body = body.replace("financial risks.", "financial risks and implementation.")
+    for change, expected in (
+        ({"original_comparisons": {k: v for k, v in entry["original_comparisons"].items() if k != "location"}}, "honest disposition"),
+        ({"original_comparisons": {**entry["original_comparisons"], "location": {"status": "missing"}}}, "exact native event"),
+        ({"excluded_fields": []}, "excluded original fields"),
+        ({"capture": {**entry["capture"], "final_url": "https://www.oecd.org/events/"}}, "exact native event"),
+        ({"capture": {**entry["capture"], "text": other_body, "sha256": hashlib.sha256(other_body.encode()).hexdigest(),
+            "bytes_base64": base64.b64encode(other_body.encode()).decode()}}, "exact native event"),
+        ({"public_fields": {**fields, "event_timezone": "GST"}, "field_evidence": {**entry["field_evidence"],
+            "event_timezone": {"value": "GST", "excerpt": "GST", "record_context": "08:30–09:45 (GST) | Room 11"}}}, "exact native event"),
+        ({"public_fields": {**fields, "raw_time_text": "08:00 - 09:45"}}, "exact native event"),
+        ({"public_fields": {**fields, "location": "Room 11"}, "field_evidence": {**entry["field_evidence"],
+            "location": {"value": "Room 11", "excerpt": "Room 11", "record_context": "08:30–09:45 (GST) | Room 11"}}}, "exact native event"),
+    ):
+        prepared = prepare_owner_checks(database, [{**manifest, "observations": [{**entry, **change}]}], root=root)
+        assert not prepared["ready"] and expected in prepared["invalid"][0]["reason"]
+    assert database.read_bytes() == before
+
+    staged = _ingest(database, tmp_path, manifest)
+    assert staged["status"] == "staged"
+    reader = _reader(database, tmp_path)
+    assert not reader.meetings_all(base_date="2026-12-05")
+    review = _review(database, tmp_path, staged["candidate_sha256"])
+    review["reviewed_at"] = "2026-12-05T23:01:00Z"
+    judgment, = review["schedule_reviews"].values()
+    params = {"queue_dir": tmp_path / "queue", "lifecycle_root": root,
+        "backup_dir": tmp_path / "backups", "apply": True}
+    judgment.update(same_event="confirmed", reason="The sources concern the same side-event.")
+    before = database.read_bytes()
+    with pytest.raises(RegistryInputError, match="must confirm the same event"):
+        approve_owner_check(database, review, **params)
+    assert database.read_bytes() == before
+    judgment.update(schedule_supported="confirmed", reason="NGFS confirms the day and clock. Conflicting venue is excluded.")
+    assert approve_owner_check(database, review, **params)["status"] == "approved"
+
+    with sqlite3.connect(database) as db:
+        packet = json.loads(db.execute("SELECT packet_json FROM meeting_check_attempts").fetchone()[0])
+        assert db.execute("SELECT candidate_json FROM climate_event_sources").fetchone()[0] == original
+    assert packet["owner_observation"] == entry and packet["original_verification_status"] == "conflict"
+    meeting, = reader.meetings_all(base_date="2026-12-05")
+    assert meeting["owner_agent_verification"]["public_fields"] == fields
+    copy = {"event_id": event, "location": "Room 11", "event_timezone": "GST"}
+    for records in ([meeting, copy], [copy, meeting]):
+        merged, = merge_meeting_observations(records)
+        assert not merged.get("location") and not merged.get("event_timezone")
+    monkeypatch.setattr(api_server, "_registry_reader", lambda: reader)
+    response = TestClient(api_server.app).get("/api/registry/meetings?base_date=2026-12-05")
+    assert response.status_code == 200
+    item, = response.json()["items"]
+    assert item["name"] == name and item["start_date"] == "2026-12-10" and item["raw_time_text"] == clock
+    assert item["organizer"] == organizers and url in response.text
+    assert not item.get("location") and not item.get("event_timezone") and room not in response.text
+    wiki = public_wiki_pages(database)["registry-meetings.md"]
+    assert name in wiki and "2026-12-10" in wiki and clock in wiki and room not in wiki
+
+
+@pytest.mark.skipif(__import__('os').name == 'nt', reason='Existing native meeting fixture imports POSIX API management')
 def test_native_owner_meeting_keeps_supported_facts_and_truthful_provenance(tmp_path):
     from test_issue136_meetings import _database as native_database, _candidate
     from climate_monitor.meetings import process_batch

@@ -75,9 +75,13 @@ Each observation has:
 For a native meeting whose official announcement uses different wording for
 `meeting` and `scheduled`, an observation can include `schedule_review` with
 `basis: same_event_published_schedule` and a nonempty `reason`. It must keep the
-exact retained source body and URL, primary event title, day, clock and venue,
-and any timezone explicitly given in that slot. If supplied, the original
-date wording must quote the day in the same slot. Both normalized values need a
+exact retained source body and URL, primary event title, day, clock, and any
+timezone explicitly given in that slot. The capture must still include the
+venue in its schedule context. A public venue must match that source. If
+official sources disagree on the original venue, mark `original_comparisons.location`
+as `conflict`, list `location` in `excluded_fields`, and omit it from both
+`public_fields` and `field_evidence`. If supplied, the original date wording
+must quote the day in the same slot. Both normalized values need a
 verbatim statement and the same primary record context in `field_evidence`.
 An official announcement can also establish a scheduled meeting on an explicit
 calendar day with no separate clock or timezone for that activity. Its exact
@@ -114,7 +118,9 @@ The independent review template lists `schedule_reviews` for the exact source
 attempts that need this judgment. The reviewer reads the full frozen body and
 records `same_event: confirmed` and `schedule_supported: confirmed` with a reason
 only when the statement concerns the actual event and its official schedule
-still supports every proposed field. A cancellation or later change affecting
+still supports every proposed field. For a timed proposal with a withheld venue,
+record the conflict in the review reason and confirm the remaining published
+schedule fields. A cancellation or later change affecting
 that event, an announcement of a different event, or unresolved meaning keeps
 the candidate unpublished. Notices for other events must be checked in their
 own context. A generic final review or a legacy acceptance cannot publish a
