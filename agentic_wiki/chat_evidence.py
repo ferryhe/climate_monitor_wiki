@@ -350,6 +350,27 @@ def verification_guidance(question, sources, answer=""):
         + ("event organizer to confirm participation dates and requirements." if event else "publisher to confirm the missing facts."))
 
 
+def _focused_report_request(question, title, active_page):
+    """Recognize a self-contained request for one already identified report."""
+    subjects = []
+    if title:
+        literal = re.escape(title)
+        subjects.append(rf"(?:(?:the (?:report|study|article) )?(?:{literal}|[\"“'‘«「『《]{literal}[\"”'’»」』》]))")
+    if active_page:
+        subjects.append(r"(?:this (?:report|article|study)|it)")
+    if not subjects:
+        return False
+    subject = "(?:" + "|".join(subjects) + ")"
+    request = (rf"{subject}|(?:please )?(?:(?:can|could) you )?(?:summari[sz]e|explain|describe|tell me about) {subject}"
+        rf"|what (?:did|does) {subject} (?:find|say|conclude|report)"
+        rf"|what (?:are|were) (?:the )?(?:(?:main|key) )?(?:findings|conclusions) (?:of|in) {subject}"
+        rf"|when (?:was|is) {subject} (?:published|released|issued)"
+        rf"|(?:what (?:is|was) )?(?:the )?publication date (?:of|for) {subject}"
+        rf"|(?:请)?(?:总结|概述|介绍)\s*{subject}"
+        rf"|{subject}\s*(?:有什么发现|有哪些主要发现|何时发布|什么时候发布)")
+    return bool(re.fullmatch(request, question.rstrip(" .?!。？！")))
+
+
 class ChatEvidence:
     def __init__(self, responder, reader_factory=None, meeting_view=None):
         self.responder = responder
@@ -382,17 +403,28 @@ class ChatEvidence:
     def answer(self, question, *, history=None, context=None, language="en", answer_mode="detailed", context_path=None):
         online = bool(self.client)
         turn = EvidenceTurn(self, question, context if online else None, (history or []) if online else [], answer_mode=answer_mode, context_path=context_path)
+        approved_answer = None
         with tempfile.TemporaryDirectory(prefix="climate-chat-") as directory:
             turn.runtime_dir = Path(directory)
             if not online or URLS.search(question):
                 turn.initial(context_path)
             text = turn.model_answer() if online else None
+            if text and turn.model_used and not turn.clarification:
+                from .article_citations import retain_publication_month
+                approved_answer = turn.approved_publication_answer(text)
+                if not approved_answer:
+                    approved_excerpts = turn.approved_pdf_summaries()
+                    text = retain_publication_month(text, [{**source, "_publication_question": question,
+                        "_publication_summary": approved_excerpts.get(source.get("evidence_id"), "")}
+                        for source in turn.sources])
             if online and not text and not any(row["tool"] != "research_state" for row in turn.trace):
                 turn.source_only = True
                 turn.previous, turn.web, turn.history = {}, {}, []
                 turn.initial(context_path)
-            text = text or turn.extractive(compact=online)
-        if not turn.clarification and (any(source.get("truncated") for source in turn.sources) or re.search(
+            if not text and not turn.clarification:
+                approved_answer = turn.approved_publication_answer("", fallback=True, incomplete=online)
+            text = approved_answer or text or turn.extractive(compact=online)
+        if not approved_answer and not turn.clarification and (any(source.get("truncated") for source in turn.sources) or re.search(
                 r"\b(unknown|partial|incomplete|unavailable|missing)\b|no (?:usable|verified|relevant).*evidence|not recorded|not stated|does not (?:specify|state)|cannot infer|budget.*(reached|exhausted)", text, re.I)):
             guidance = verification_guidance(question, turn.sources, text)
             if "Manual verification:" not in text and not re.search(r"\b(?:check|open|ask|verify)\b.{0,100}\b(?:official|publisher|organizer|source URL|Registry)\b", text, re.I):
@@ -452,6 +484,7 @@ class EvidenceTurn:
         self._meeting_chronology_by_snapshot = {}
         self._meeting_chronology_scope_by_snapshot = {}
         self._last_meeting_snapshot_key = None
+        self.approved_meeting_sources = {}
         self.clarification = self.model_used = False
         self.source_only = not bool(owner.client)
         self.runtime_dir = None
@@ -579,6 +612,8 @@ class EvidenceTurn:
             from climate_registry.article_dates import CONTENT_DATE_FIELDS
             source.update({key: item[key] for key in CONTENT_DATE_FIELDS if key in item})
             source.update({key: item[key] for key in ("publication_date", "publication_date_evidence", "content_version_id", "published_candidate_sha256") if key in item})
+            if kind == "wiki":
+                source.update({key: item[key] for key in ("source_dates", "change_note") if key in item})
             source["date_kind"] = item.get("content_date_basis") or source["date_kind"]
             if "content_date" in item:
                 source["date"] = item["content_date"] or "-"
@@ -1180,6 +1215,9 @@ class EvidenceTurn:
                         candidates = [pair for pair in candidates if relevance(pair)]
                     for item, facts, kind in candidates[:8]:
                         detail = (reader.pdf_article if kind == "pdf_article" else reader.article)(item["article_id"])
+                        if kind == "pdf_article":
+                            from climate_registry.article_dates import pdf_article_publication_citation
+                            detail = pdf_article_publication_citation(detail)
                         text = article_text(detail, facts)
                         if not self.source_only:
                             text = web_excerpt(text, query, 1200)
@@ -1253,7 +1291,15 @@ class EvidenceTurn:
                 item = {**item, **chunk.date_metadata, "name": chunk.heading,
                     "document_id": chunk.path, "excerpt": chunk.markdown}
                 text = chunk.markdown + "\n\n" + text
-        return self.add(item, kind="meeting", text=text, version=version, candidate=candidate)
+        entry = self.add(item, kind="meeting", text=text, version=version, candidate=candidate)
+        if (entry and not candidate and item.get("verification_status") == "verified"
+                and reference.get("entity_kind") in {"meeting", "pdf_meeting"}
+                and reference.get("entity_id") == (item.get("pdf_event_id") or item.get("event_id"))
+                and re.fullmatch(r"[0-9a-f]{64}", sha or "")):
+            from climate_registry.meeting_sections import approved_meeting_answer_fields
+
+            self.approved_meeting_sources[entry["index"]] = (reference, approved_meeting_answer_fields(item))
+        return entry
 
     def get_meeting_details(self, event_id):
         reader = self.reader()
@@ -2065,10 +2111,137 @@ class EvidenceTurn:
             text += "\n\nThis answer is partial; some requested facts remain unverified."
         return text
 
+    def approved_wiki_chunks(self):
+        registered = {source["evidence_id"]: (source["path"], source["published_candidate_sha256"])
+            for source in self.sources if source["corpus"] == "wiki" and source.get("published_candidate_sha256")}
+        if not registered:
+            return {}
+        return {chunk.id: chunk for chunk in self.owner.responder.kb.chunks
+            if registered.get(chunk.id) == (chunk.path, chunk.date_metadata.get("published_candidate_sha256"))}
+
+    def approved_pdf_summaries(self):
+        from .wiki_agent import _approved_pdf_observation_summary
+
+        return {key: _approved_pdf_observation_summary(chunk.markdown)
+            for key, chunk in self.approved_wiki_chunks().items()}
+
+    def approved_publication_answer(self, text, *, fallback=False, incomplete=False):
+        from .article_citations import (PublicationSource, approved_pdf_publication_month,
+            approved_publication_answer, article_date_answer_gaps, meeting_publication_source,
+            publication_answer_numbers, publication_source, requests_article_change_note, requests_article_dates)
+        from .wiki_agent import _approved_pdf_observation_summary, _approved_registry_article_summary, _strip_markdown
+
+        used = set(publication_answer_numbers(text)) if not fallback else {str(entry["index"]) for entry in self.evidence}
+        question = _strip_markdown(self.question).casefold()
+        chunks = self.approved_wiki_chunks()
+        entries = {source["evidence_id"]: source for source in self.sources if source["evidence_id"] in chunks}
+        monthly = {str(source["index"]) for key, source in entries.items()
+            if approved_pdf_publication_month(source, chunks[key].path)}
+        articles = {str(source["index"]): publication_source(source,
+            summary=_approved_registry_article_summary(document.markdown))
+            for key, source in entries.items() if chunks[key].path.startswith("wiki/article-")
+            and (document := self.wiki_chunk_document(chunks[key]))}
+        article_dates = article_date_answer_gaps(text, articles, self.question)
+        events = {}
+        for entry in self.evidence:
+            source = entry["source"]
+            number = str(entry["index"])
+            if meeting := self.approved_meeting_sources.get(entry["index"]):
+                reference, fields = meeting
+                events[number] = meeting_publication_source(source["document_title"], reference["entity_id"],
+                    reference["candidate_sha256"], fields)
+            elif (source.get("entity_kind") in {"meeting", "pdf_meeting"}
+                    and (chunk := chunks.get(source["evidence_id"]))):
+                events[number] = meeting_publication_source(chunk.heading, source["entity_id"],
+                    source["published_candidate_sha256"], tuple(chunk.markdown.splitlines()[1:]))
+        protected = monthly | set(events) | article_dates
+        if not protected:
+            return None
+
+        requested, focused = set(), set()
+        for key, source in entries.items():
+            number = str(source["index"])
+            title = _strip_markdown(source["document_title"]).casefold()
+            active_page = self.context_path in {chunks[key].path, chunks[key].path.removeprefix("wiki/")}
+            if active_page or title and (question == title or re.search(r"(?<![a-z0-9])" + re.escape(title) + r"(?![a-z0-9])", question)):
+                requested.add(number)
+                if _focused_report_request(question, title, active_page):
+                    focused.add(number)
+        focused_on_one_report = len(focused) == 1
+        if focused_on_one_report and not focused & protected and used <= focused:
+            # An explicitly separate request may keep its existing answer.
+            return None
+
+        # A registered number or one title in a compound request cannot establish
+        # which report supports the other clauses.
+        ambiguous = not focused_on_one_report and len(self.evidence) > 1
+        if not focused_on_one_report:
+            used = {str(entry["index"]) for entry in self.evidence}
+        else:
+            used.update(requested)
+
+        selected = {}
+        for entry in self.evidence:
+            source = entry["source"]
+            number = str(entry["index"])
+            if number not in used:
+                continue
+            chunk = chunks.get(source["evidence_id"])
+            if number in events:
+                if meeting := self.approved_meeting_sources.get(entry["index"]):
+                    reference, _ = meeting
+                    source.update(entity_kind=reference["entity_kind"], entity_id=reference["entity_id"],
+                        published_candidate_sha256=reference["candidate_sha256"], date_kind="event_date")
+                selected[number] = events[number]
+            elif number in articles:
+                selected[number] = articles[number]
+            elif chunk:
+                # Other approved primary pages keep their own dates and current summaries.
+                summary = _approved_pdf_observation_summary(chunk.markdown)
+                selected[number] = publication_source(source, summary=summary)
+            elif source.get("url") or source.get("source_urls"):
+                # A registered source can be opened, even when no approved extract can be reproduced.
+                selected[number] = PublicationSource(source["document_title"], (None, None), None)
+
+        # Reuse the answer and the existing per-source fallback allowance as one budget.
+        # This leaves room for a single longer approved summary without adding extra model calls.
+        fallback_cap = 3000
+        fallback_allowance = min(fallback_cap, sum(len(entry["text"]) for entry in self.evidence
+            if str(entry["index"]) in selected))
+        date_question_numbers = {number for number in article_dates & (focused if focused_on_one_report else selected.keys())
+            if requests_article_dates(self.question, articles[number].title)}
+        note_numbers = date_question_numbers & (selected.keys() if len(selected) == 1 else focused)
+        if requests_article_change_note(question):
+            note_numbers = selected.keys()
+        return approved_publication_answer(selected, min(MAX_TEXT, max(len(text), fallback_allowance)),
+            incomplete=incomplete, ambiguous=ambiguous, event_allowance=fallback_cap if not monthly else 0,
+            change_note_numbers=note_numbers, date_question_numbers=date_question_numbers)
+
     def extractive(self, compact=False):
+        from .article_citations import INCOMPLETE_SYNTHESIS, approved_pdf_publication_month
+
+        approved_summaries = self.approved_pdf_summaries()
+
+        def published_pdf_evidence(entry, fallback):
+            source = entry["source"]
+            month = approved_pdf_publication_month(source, source["path"]) if entry["kind"] == "wiki" else None
+            if not month:
+                return fallback
+            index = entry["index"]
+            date_line = f"Published in {month}. [{index}]"
+            summary = approved_summaries.get(source["evidence_id"])
+            if summary:
+                quote = date_line + f"\n\n> {summary} [{index}]"
+                if len(quote) <= len(fallback):
+                    return quote
+            pointer = date_line + " See the cited source for the full approved summary."
+            return pointer if len(pointer) <= len(fallback) else date_line
+
         if compact:
-            lines = ["No synthesized final answer was returned; this response is incomplete."]
-            lines.extend(f"[{entry['index']}] {entry['source']['title']}: {web_excerpt(entry['text'], self.question, 300)}" for entry in self.evidence[:3])
+            lines = [INCOMPLETE_SYNTHESIS]
+            lines.extend(published_pdf_evidence(entry,
+                f"[{entry['index']}] {entry['source']['title']}: {web_excerpt(entry['text'], self.question, 300)}")
+                for entry in self.evidence[:3])
             notes = list(dict.fromkeys(self.notes))
             failures = [note for note in notes if note.startswith("Model unavailable (")]
             lines.extend([*list(dict.fromkeys([*failures, *notes[-2:]]))[:3], verification_guidance(self.question, self.sources)])
@@ -2086,7 +2259,8 @@ class EvidenceTurn:
                     if not entry["source"]["truncated"]:
                         self.notes.append("Reading window limitation: this overview shows selected passages; additional page evidence is retained for follow-up questions.")
                     entry["source"]["truncated"] = True
-            lines.extend([f"\n{entry['index']}. **{entry['source']['title']}** [{entry['index']}]", text])
+            lines.extend([f"\n{entry['index']}. **{entry['source']['title']}** [{entry['index']}]",
+                published_pdf_evidence(entry, text)])
         lines.extend(["", *dict.fromkeys(self.notes)])
         if not self.evidence and not self.clarification:
             lines.append("No usable evidence was available for this request. Missing records are not proof of absence.")

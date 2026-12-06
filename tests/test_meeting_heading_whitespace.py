@@ -13,7 +13,8 @@ def test_multiline_meeting_heading_preserves_source_and_event_date_acceptance(tm
     record = {"name": name, "origin": "pdf_import", "verification_status": "verified",
               "raw_date": source_date, "start_date": "2027-11-08", "end_date": "2027-11-19",
               "date_precision": "day", "event_id": "test-event", "pdf_observations": [],
-              "owner_agent_verification": {"public_fields": {"name": name, "raw_date": source_date}}}
+              "owner_agent_verification": {"public_fields": {"name": name, "raw_date": source_date,
+                  "start_date": "2027-11-08", "end_date": "2027-11-19", "date_precision": "day"}}}
     before = deepcopy(record)
     page = _render_registry_meetings([record])
     assert "## " + " ".join(name.split()) + "\n" in page
@@ -24,6 +25,13 @@ def test_multiline_meeting_heading_preserves_source_and_event_date_acceptance(tm
     path.write_text(page, encoding="utf-8")
     assert path.read_text(encoding="utf-8") == page
     assert _event_date_evidence(record, {"excerpt": page}) == ([], [])
+
+    unapproved_interval = deepcopy(record)
+    unapproved_interval.update(start_date="2028-01-02", end_date="2028-01-03")
+    unapproved_interval["owner_agent_verification"]["public_fields"] = {"name": name, "raw_date": source_date}
+    unapproved_page = _render_registry_meetings([unapproved_interval])
+    assert source_date.replace("\r\n", "\n") in unapproved_page
+    assert "Date(s):" not in unapproved_page and "2028-01" not in unapproved_page
 
     other = deepcopy(record)
     other.update(name="Other conference", start_date="2027-10-01", end_date="2027-10-02",

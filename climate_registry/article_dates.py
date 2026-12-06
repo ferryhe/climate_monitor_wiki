@@ -365,6 +365,38 @@ def _pdf_date_binding_matches(binding, occurrence):
         and all(owner.get(key) == binding[key] for key in ("source_url", "final_url", "capture_sha256")))
 
 
+def pdf_article_publication_citation(article):
+    """Recover a legacy aggregate proof from its exact approved occurrence DTO."""
+    proof = article.get("publication_date_evidence") or {}
+    verification = article.get("publication_date_verification") or {}
+    if (not isinstance(proof, dict) or not isinstance(verification, dict)
+            or proof.get("table") != "registry_reviews" or not proof.get("record_id")
+            or proof["record_id"] != verification.get("review_id") or proof.get("source_binding")):
+        return article
+    matches = []
+    for row in article.get("occurrences", []):
+        local = row.get("publication_date_evidence") or {}
+        if not isinstance(local, dict):
+            continue
+        binding = local.get("source_binding") or {}
+        if (isinstance(binding, dict) and all(binding.get(field) for field in
+                ("occurrence_id", "source_url", "final_url", "capture_sha256", "owner_review_id",
+                    "source_revision_sha256", "packet_sha256"))
+                and _pdf_date_binding_matches(binding, row)
+                and row.get("publication_date") == article.get("publication_date")
+                and row.get("publication_date_verification") == verification
+                and {key: value for key, value in local.items() if key != "source_binding"} == proof):
+            matches.append(local)
+    if len(matches) != 1:
+        return article
+    result = {**article, "publication_date_evidence": matches[0]}
+    if (article.get("content_date_basis") == "publication_date"
+            and article.get("content_date") == article.get("publication_date")
+            and article.get("content_date_evidence") == proof):
+        result["content_date_evidence"] = matches[0]
+    return result
+
+
 def pdf_date_primary_occurrence(record):
     """Pick the article's approved source within the occurrences being shown."""
     from .owner_dates import PDF_SOURCE_DATES

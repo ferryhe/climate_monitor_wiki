@@ -79,8 +79,36 @@ exact retained source body and URL, primary event title, day, clock and venue,
 and any timezone explicitly given in that slot. If supplied, the original
 date wording must quote the day in the same slot. Both normalized values need a
 verbatim statement and the same primary record context in `field_evidence`.
-Ingest stages the proposal as unchecked. It leaves the literal evidence path
-available for meetings that quote both terms.
+An official announcement can also establish a scheduled meeting on an explicit
+calendar day with no separate clock or timezone for that activity. Its exact
+name, day, and scheduled action must appear together in the retained
+announcement. The venue must match the native event and the source context.
+Leave the clock, timezone, participation link, and deadline unset in this
+date-only scope. A parent agenda or another activity cannot supply those
+details. Any conflicting or unresolved schedule update for that activity,
+including a date or venue stated in a heading, must be resolved before approval.
+A notice that names the activity still needs resolution when it is quoted or
+its subject cannot be confirmed. A separate activity may name the proposed
+event as a time or scope reference without changing its schedule. To scope
+later updates, a short title must be declared uniquely in the parent heading's
+overview alongside the full activity name and dated announcement. Conflicting
+declarations require review. Use visible heading text when a title is formatted
+or linked. A separately titled sub-event in the retained programme has its own
+scope, including when punctuation joins its title to the parent activity.
+A shared statement can still apply to both the parent and a sub-event when it
+names them as separate subjects. Check every member of a comma- or
+conjunction-separated list. A time or scope reference can cover several list
+items under the same activity and predicate. A closed parenthetical reference
+list has its own boundary. A later subject or a predicate inside the parentheses
+requires its own evidence check.
+The programme's direct headings support session names. For timed agendas, use
+the timed section and the item immediately following its last clock row so
+surrounding page sections do not supply activity names.
+The full name remains required for the initial
+date evidence. A proposed organizer must match the native record and
+the source must explicitly identify that party as organizing the same event.
+Ingest stages both forms as unchecked.
+The literal evidence path stays available for meetings that quote both terms.
 
 The independent review template lists `schedule_reviews` for the exact source
 attempts that need this judgment. The reviewer reads the full frozen body and

@@ -739,6 +739,362 @@ def _pdf_key_date_fields(fields, evidence, text, *, linked_version=None, deadlin
     return normalized
 
 
+_NATIVE_DAY_OTHER_ACTIVITY = re.compile(
+    r"^(?:[\w'-]+\s+){0,7}(?:briefing|ceremony|conference|discussion|forum|meeting|panel|reception|roundtable|session|track|workshop)"
+    r"(?:\s+\d+)?(?=$|\s*[,:(]|\s+(?:is|was|has|will|takes|starts|scheduled|following|follows|after|before|during|alongside|for|of|within)\b)", re.I,
+)
+
+
+def _native_day_programme_titles(page):
+    from climate_monitor.meeting_fields import TIME_TEXT
+    from .capture import _plain_markdown
+
+    agenda = re.search(r"(?mi)^##[ \t]+(?:program(?:me)?|agenda)[ \t]*$", page)
+    if not agenda:
+        return []
+    section = re.split(r"(?m)^#{1,2}[ \t]+", page[agenda.end():], maxsplit=1)[0]
+    lines = section.splitlines()
+    headings = [(index, len(title[1]), title[2]) for index, line in enumerate(lines)
+                if (title := re.fullmatch(r"(#{3,6})[ \t]+(.+)", line))]
+    clock_rows = [index for index, line in enumerate(lines) if TIME_TEXT.fullmatch(line.strip())]
+    if clock_rows:
+        headings = [heading for heading in headings if heading[0] > clock_rows[0]]
+    if not headings:
+        return []
+    level = headings[0][1] if clock_rows else min(heading[1] for heading in headings)
+    entries = [heading for heading in headings if heading[1] == level]
+    if clock_rows:
+        # End the confirmed list at the first item after the final clock row.
+        last_clock = clock_rows[-1]
+        first_final = next((i for i, entry in enumerate(entries) if entry[0] > last_clock), len(entries))
+        entries = entries[:first_final + 1]
+    return [title for _, _, raw in entries if (title := _plain_markdown(raw))]
+
+
+def _native_day_short_name(text, name, schedule):
+    from .capture import _plain_markdown
+
+    heading = re.search(r"(?m)^#[ \t]+([^\r\n]+)", text)
+    if heading is None:
+        return None, set(), "", False
+    parent_title = heading[1].strip()
+    name_parts = re.fullmatch(rf"(.+?)\s+of\s+(?:the\s+)?{re.escape(parent_title)}", name, re.I)
+    if name_parts is None:
+        return None, set(), "", False
+    page = re.split(r"(?m)^#[ \t]+", text[heading.end():], maxsplit=1)[0]
+    overview = re.split(r"(?m)^#{1,6}[ \t]+", page, maxsplit=1)[0]
+    at = overview.find(schedule)
+    if at < 0:
+        return None, set(), "", False
+    short_name = name_parts[1]
+    declaration = re.compile(
+        rf"(?m)^[ \t]*(?:#{{1,6}}[ \t]+)?\**{re.escape(short_name)}[ \t]*:[ \t]*([^\r\n]+)", re.I,
+    )
+    labels = list(declaration.finditer(text))
+    local_labels = [label for label in labels if heading.end() <= label.start() < heading.end() + at]
+    if not local_labels:
+        return None, set(), "", False
+    children = "|".join(re.escape(title) for title in _native_day_programme_titles(page))
+    child_suffix = rf"(?:\s+|\s*[:–—-]\s*)(?:{children})(?!\w)" if children else ""
+
+    descriptions = {" ".join(label[1].strip(" *_").casefold().split()) for label in local_labels}
+    conflicting_labels = any(
+        label not in local_labels and not (
+            child_suffix and heading.end() + at <= label.start() < heading.end() + len(page)
+            and re.match(child_suffix, ": " + _plain_markdown(label[1]), re.I)
+        )
+        for label in labels
+    )
+    ambiguous = len(descriptions) != 1 or "" in descriptions or conflicting_labels
+    return short_name, {label[0].strip() for label in local_labels}, child_suffix, ambiguous
+
+
+def _native_day_event_statements(text, name, schedule, short_name, declared_titles, child_suffix):
+    from .capture import _plain_markdown
+
+    qualifier = re.match(r"(\w+)\s+track\b", name, re.I)
+    programme = rf"(?:{re.escape(qualifier[1])}\s+)?program(?:me)?" if qualifier else r"program(?:me)?"
+    reference = re.compile(rf"^(?:this|the)\s+(?:schedule|event|meeting|track|{programme})\b", re.I)
+    notice_title = re.compile(
+        r"^(?:(?:new|revised|updated|important|official)\s+)*"
+        r"(?:announcements?|cancell?ations?|changes?|dates?|location|notices?|postponement|"
+        r"rescheduling|schedule|status|updates?|venue)"
+        r"(?:\s+(?:announcements?|changes?|notices?|updates?))*\b", re.I,
+    )
+
+    event_name = re.escape(name)
+    child_subject = None
+    boundary = r"(?!\w)"
+    if child_suffix:
+        child_subject = re.compile(
+            rf"(?<!\w)(?:the\s+)?(?:{event_name}|{re.escape(short_name)}){child_suffix}", re.I,
+        )
+        boundary = rf"(?!\w|{child_suffix})"
+    other_activity = _NATIVE_DAY_OTHER_ACTIVITY
+    named_event = re.compile(rf"(?<!\w){event_name}{boundary}", re.I)
+    full_subject = re.compile(rf"^(?:the\s+)?{event_name}{boundary}", re.I)
+    short_subject = re.compile(
+        rf"^(?:the\s+)?{re.escape(short_name)}{boundary}(?!\s+of\b|['’]s\b)", re.I
+    ) if short_name else None
+
+    def name_subject(statement):
+        return full_subject.match(statement) or short_subject and short_subject.match(statement)
+
+    def is_child_subject(statement):
+        return child_subject is not None and child_subject.match(statement) is not None
+
+    # A second activity may use the target name as a time or scope reference.
+    relation = re.compile(r"\b(?:following|follows|after|before|during|alongside|for|of|within)\s+(?:the\s+)?$", re.I)
+    clause_boundary = re.compile(r"\bthat\s+|\s*[:;–—]\s+", re.I)
+
+    conjunction = r"\b(?:and|or|nor|as well as)\s+"
+    member_boundary = re.compile(rf",\s*(?:{conjunction})?|{conjunction}", re.I)
+    scoped_reference = re.compile(r"\b(?:after|before|between|during|following|for|of|within|alongside)\b", re.I)
+    finite_verb = re.compile(
+        r"\b(?:is|was|has|does|are|were|have|do|will|would|can|could|may|might|shall|should|must)\b", re.I,
+    )
+
+    def closing_parenthesis(fragment, start):
+        depth = 1
+        for index, char in enumerate(fragment[start:], start):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    return index
+        return None
+
+    def mentions_short_subject(statement):
+        if short_subject is None:
+            return False
+        # Keep punctuation inside a documented child title out of the clause boundaries.
+        if child_subject:
+            statement = child_subject.sub(" ", statement)
+        for fragment in clause_boundary.split(statement):
+            fragment = fragment.lstrip()
+            leading = re.sub(r"^(?:both|either|neither)\s+", "", fragment, flags=re.I)
+            if short_subject.match(leading):
+                return True
+            scope = next((ref for ref in scoped_reference.finditer(fragment)
+                          if other_activity.fullmatch(fragment[:ref.start()].rstrip(" ,("))), None)
+            parenthesized = scope and fragment[:scope.start()].rstrip().endswith("(")
+            scope_end = closing_parenthesis(fragment, scope.end()) if parenthesized else None
+            # A closed parenthetical without its own predicate is a single reference phrase.
+            reference_list = scope_end is not None and not finite_verb.search(fragment, scope.end(), scope_end)
+            if parenthesized and not reference_list and short_subject.match(fragment[scope.end():].lstrip()):
+                return True
+            for separator in member_boundary.finditer(fragment):
+                following = fragment[separator.end():]
+                match = short_subject.match(following)
+                if not match:
+                    continue
+                if scope and scope.end() <= separator.start():
+                    if parenthesized:
+                        if reference_list and separator.end() + match.end() <= scope_end:
+                            continue
+                    else:
+                        intervening = fragment[scope.end():separator.start()]
+                        predicate = finite_verb.search(following[match.end():])
+                        if (not finite_verb.search(intervening) and predicate
+                                and predicate[0].casefold() in {"is", "was", "has", "does"}):
+                            continue
+                return True
+        return False
+
+    def distinct_reference(value):
+        if mentions_short_subject(value):
+            return False
+        references = [fragment[:match.start()] for fragment in clause_boundary.split(value)
+                      for match in named_event.finditer(fragment)]
+        return bool(references) and all(other_activity.match(prefix) and relation.search(prefix)
+                                        for prefix in references)
+
+    def mentions_event(statement):
+        return bool(named_event.search(statement) or mentions_short_subject(statement))
+
+    def subject_after_label(statement):
+        label = notice_title.match(statement)
+        if label:
+            detail = statement[label.end():].lstrip()
+            if re.match(r"^(?:for|of|about|regarding)\s+|^[:–—-]", detail, re.I):
+                detail = re.sub(r"^(?:for|of|about|regarding)\s+|^[:–—-]\s*", "", detail, flags=re.I)
+                return name_subject(detail), detail
+        return name_subject(statement), statement
+
+    sections: list[tuple[int, bool, bool]] = []
+    follows_schedule = False
+    statements = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line in declared_titles:
+            continue
+        in_event, in_notice = sections[-1][1:] if sections else (False, False)
+        if heading := re.fullmatch(r"(#{1,6})\s+(.+)", line):
+            level, title = len(heading[1]), _plain_markdown(heading[2])
+            while sections and sections[-1][0] >= level:
+                sections.pop()
+            in_event, in_notice = sections[-1][1:] if sections else (False, False)
+            label = notice_title.match(title)
+            match, named_title = subject_after_label(title)
+            labeled = title.partition(":")
+            if match is None and labeled[1] and not is_child_subject(named_title):
+                named_title = labeled[2].lstrip()
+                match = name_subject(named_title)
+            suffix = named_title[match.end():].lstrip() if match else ""
+            names_event = bool(match and (
+                not suffix or suffix[0] in ":–—-(," or notice_title.match(suffix)
+                or re.match(r"^(?:has|is|must|takes|was|will|won't)\b", suffix, re.I)
+            ))
+            detail = title[label.end():].strip() if label else ""
+            mentions_target = mentions_event(title)
+            distinct = not names_event and (
+                distinct_reference(title) or not mentions_target and (
+                    is_child_subject(named_title)
+                    or other_activity.match(named_title)
+                    or re.match(r"^(?:for|of|about|regarding)\s+", detail, re.I)
+                )
+            )
+            scoped = names_event or in_event and not distinct
+            if scoped:
+                # A date in an update label dates the notice; substantive update headings need review.
+                neutral_label = not in_notice or names_event
+                if label:
+                    detail = "" if names_event else title[label.end():].strip()
+                    dated_notice = re.fullmatch(r"\(([^()]+)\)", detail)
+                    neutral_label = bool(
+                        re.fullmatch(r"(?:updates?|announcements?|notices?|schedule)", label[0], re.I)
+                        and (not detail or dated_notice and _dates(dated_notice[1], strict=True)["date_precision"] == "day")
+                    )
+                if suffix or not neutral_label:
+                    statements[title] = None
+            if not names_event and not distinct and mentions_target:
+                statements[title] = None
+            sections.append((level, scoped, scoped and (in_notice or bool(label) or named_title != title)))
+            follows_schedule = False
+            continue
+        for statement in re.split(r"(?<=[.!?])\s+", line):
+            statement = statement.strip("*_").rstrip(".!?")
+            visible = _plain_markdown(statement)
+            match, clause = subject_after_label(visible)
+            if match is None and (follows_schedule or in_event):
+                match = reference.match(clause)
+            if match is not None:
+                statements.setdefault(statement, clause[match.end():].lstrip(" ,:"))
+            elif mentions_event(visible):
+                if not distinct_reference(visible):
+                    statements[statement] = None
+                else:
+                    follows_schedule = False
+            elif is_child_subject(clause) or other_activity.match(clause):
+                follows_schedule = False
+            elif in_notice or (in_event or follows_schedule) and notice_title.match(visible):
+                statements[statement] = None
+            if statement == schedule:
+                follows_schedule = True
+    return statements
+
+
+def _native_day_schedule_evidence(original, fields, evidence, text):
+    from climate_monitor.meeting_fields import TIME_TEXT
+    from climate_monitor.meetings import _bound_evidence_contexts, _event_date_context, _heading_schedule
+    from climate_monitor.pdf_intake import _MONTH
+
+    if (original.get("event_type") != "meeting" or original.get("status") != "scheduled"
+            or original.get("date_precision") != "day"
+            or fields["location"] != original.get("location")
+            or any(record.get(key) is not None for record in (original, fields)
+                   for key in ("end_date", "raw_time_text", "event_timezone"))
+            or any(fields.get(key) is not None for key in ("online_url", "deadline_type", "deadline_date"))):
+        return False
+    name, day, venue = fields["name"], fields["start_date"], fields["location"]
+    date_proof = evidence["start_date"]
+    date_excerpt = date_proof.get("excerpt")
+    context = date_proof.get("record_context")
+    if not _nonempty(context) or not _nonempty(date_excerpt):
+        return False
+    if not all(
+        evidence[key].get("record_context") == context
+        and _nonempty(evidence[key].get("excerpt"))
+        and evidence[key]["excerpt"] in context
+        for key in ("event_type", "status", "start_date")
+    ):
+        return False
+    dates = _dates(date_excerpt, strict=True)
+    if dates != {"start_date": day, "end_date": None, "date_precision": "day"}:
+        return False
+    if "raw_date" in fields:
+        proof = evidence["raw_date"]
+        if (not isinstance(proof, dict) or proof.get("record_context") != context
+                or fields["raw_date"] != date_excerpt or proof.get("excerpt") != date_excerpt):
+            return False
+
+    sentence = context.strip().rstrip(".!?")
+    short_name, declared_titles, child_suffix, ambiguous = _native_day_short_name(text, name, sentence)
+    if ambiguous:
+        return False
+    statements = _native_day_event_statements(text, name, sentence, short_name, declared_titles, child_suffix)
+    modifier = r"(?:\s+(?:now|currently|instead))?"
+    planned = (
+        rf"(?:will{modifier}\s+(?:bring together|take place|be held|convene)|"
+        rf"(?:is|has{modifier}\s+been|will{modifier}\s+be){modifier}\s+scheduled|takes place){modifier}"
+    )
+    day_literal = rf"(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}} {_MONTH} \d{{4}}|{_MONTH} \d{{1,2}},? \d{{4}})"
+    schedule = re.compile(rf"^(?:on\s+({day_literal}),?\s+{planned}|{planned}\s+(?:on|for)\s+({day_literal}))\b", re.I)
+    statement = schedule.match(statements.get(sentence) or "")
+    if (not statement or (statement[1] or statement[2]).casefold() != date_excerpt.casefold()
+            or TIME_TEXT.search(sentence)
+            or sentence not in {value.strip() for value in _bound_evidence_contexts(text, date_excerpt, name)}
+            or not _event_date_context(sentence, date_excerpt, name)
+            or _heading_schedule(text, date_excerpt, name)):
+        return False
+    organizer_sentence = None
+    if organizer := fields.get("organizer"):
+        proof = evidence.get("organizer")
+        if (organizer != original.get("organizer") or not isinstance(proof, dict)
+                or not _nonempty(proof.get("record_context"))):
+            return False
+        organizer_sentence = proof["record_context"].strip().rstrip(".!?")
+        clause = statements.get(organizer_sentence) or ""
+        role = rf"^(?:(?:is|was|will be)\s+)?(?:co[- ]?)?organi[sz]ed(?: jointly)? by\s+(?:the\s+)?{re.escape(organizer)}(?=\W|$)"
+        if not re.match(role, clause, re.I):
+            return False
+
+    place = re.compile(rf"(?:at|in)\s+{re.escape(venue)}(?: - In-Person)?", re.I)
+    unstable = re.compile(
+        _PDF_PREREQUISITE + r"|\b(?:cancelled|canceled|called off|postponed|rescheduled|"
+        r"tentative|provisional|no longer|instead of|moved to|changed to|to be (?:confirmed|announced))\b", re.I,
+    )
+    for wording, clause in statements.items():
+        if not clause or unstable.search(clause):
+            return False
+        if wording == organizer_sentence:
+            continue
+        event_schedule = schedule.match(clause)
+        if not event_schedule or _dates(event_schedule[1] or event_schedule[2], strict=True)["start_date"] != day:
+            return False
+        remainder = clause[event_schedule.end():].strip()
+        if wording == sentence and re.search(r"\bbring together\b", event_schedule[0], re.I):
+            # Participants' descriptions can follow the action; an attached venue still needs proof.
+            if at := re.search(r"\bat\s+", remainder, re.I):
+                if not place.fullmatch(remainder[at.start():]):
+                    return False
+        elif remainder and not place.fullmatch(remainder):
+            return False
+    location = evidence["location"]
+    excerpt, location_context = location.get("excerpt"), location.get("record_context")
+    if not _nonempty(excerpt) or venue not in excerpt or not _nonempty(location_context):
+        return False
+    if location_context == context:
+        return bool(re.search(r"\b(?:at\s+|venue:\s*)" + re.escape(excerpt) + r"(?=\W|$)", sentence, re.I))
+    heading = re.search(r"(?m)^#[ \t]+[^\r\n]+", text)
+    if heading is None:
+        return False
+    overview = re.split(r"(?m)^#{1,6}[ \t]+", text[heading.end():], maxsplit=1)[0]
+    return (sentence in overview and location_context in overview and excerpt in location_context
+            and bool(re.fullmatch(r"Location:?[ \t]*\r?\n\s*" + re.escape(excerpt), location_context, re.I)))
+
+
 def _native_meeting_schedule_evidence(target, fields, evidence, capture):
     from climate_monitor.meetings import _heading_schedule, _schedule_day, _schedule_timezone
 
@@ -753,11 +1109,15 @@ def _native_meeting_schedule_evidence(target, fields, evidence, capture):
     location_proof = evidence.get("location")
     type_proof = evidence.get("event_type")
     status_proof = evidence.get("status")
-    if (not all(isinstance(value, dict) for value in (binding, date_proof, time_proof, location_proof, type_proof, status_proof))
+    if (not all(isinstance(value, dict) for value in (binding, date_proof, location_proof, type_proof, status_proof))
             or binding.get("content_sha256") != capture["sha256"]
             or binding.get("source_url") != capture["final_url"]
             or name != target["fields"].get("name") or day != target["fields"].get("start_date")
-            or fields.get("date_precision") != "day" or not all(map(_nonempty, (name, day, time, location)))):
+            or fields.get("date_precision") != "day" or not all(map(_nonempty, (name, day, location)))):
+        return False
+    if time is None:
+        return _native_day_schedule_evidence(target["fields"], fields, evidence, text)
+    if not _nonempty(time) or not isinstance(time_proof, dict):
         return False
     date_excerpt, time_excerpt, location_excerpt = (proof.get("excerpt") for proof in (date_proof, time_proof, location_proof))
     if not all(map(_nonempty, (date_excerpt, time_excerpt, location_excerpt))) or time not in time_excerpt:

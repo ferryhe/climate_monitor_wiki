@@ -15,7 +15,7 @@ from climate_monitor.meeting_fields import key_date_label
 from .persistent import _file_sha256, _read_only_connection, _validate_database
 from .capture import article_body_markdown, article_preview
 from .read_api import RegistryNotFoundError, RegistryReader
-from .meeting_sections import meeting_wiki_section
+from .meeting_sections import approved_meeting_answer_fields, approved_meeting_schedule_fields, meeting_wiki_section
 from .information_checks import deduplicate_pdf_occurrences, pdf_occurrence_passage_key
 
 
@@ -236,6 +236,26 @@ def _reviewed_date_text(record: dict, field: str) -> str | None:
     return _article_date_text(value, record.get(field + "_evidence"))
 
 
+def wiki_content_date_metadata(article: dict) -> dict:
+    metadata = {key: article.get(key) for key in (
+        "content_date", "content_date_basis", "content_date_label", "content_date_authority",
+        "content_date_precision", "content_date_normalization", "content_date_evidence",
+        "published_candidate_sha256", "content_version_id")}
+    source_dates = {}
+    for field in ("updated_date", "revision_date"):
+        if _reviewed_date_text(article, field):
+            value = article[field]
+            evidence = article.get(field + "_evidence") or {}
+            precision = evidence.get("source_date_precision") or evidence.get("date_precision")
+            precision = precision or ("month" if len(value) == 7 else "day")
+            source_dates[field] = {"value": value[:7] if precision == "month" else value, "precision": precision}
+    if source_dates:
+        metadata["source_dates"] = source_dates
+    if change_note := (article.get("content_update") or {}).get("change_note"):
+        metadata["change_note"] = change_note
+    return metadata
+
+
 def _content_date_blocks(article: dict) -> list[str]:
     blocks = []
     if article.get("content_date"):
@@ -248,24 +268,26 @@ def _content_date_blocks(article: dict) -> list[str]:
             article["content_date"], evidence))
         blocks.append(f"Content date basis: {article['content_date_basis']}; authority: {article['content_date_authority']}")
     if "content_date_basis" in article:
-        blocks.append("Content date metadata: " + json.dumps({key: article.get(key) for key in
-            ("content_date", "content_date_basis", "content_date_label", "content_date_authority", "content_date_precision", "content_date_normalization",
-             "content_date_evidence", "published_candidate_sha256", "content_version_id")}, ensure_ascii=False))
+        blocks.append("Content date metadata: " + json.dumps(wiki_content_date_metadata(article), ensure_ascii=False))
     return blocks
+
+
+def registry_article_version_summary(article: dict) -> str | None:
+    """Return the standalone version summary when it is outside the report history."""
+    report_summary = article.get("report_summary")
+    if report_summary and not any(appearance.get("version_id") == article.get("current_version_id")
+            and appearance.get("summary") == report_summary for appearance in article.get("appearances", ())):
+        return report_summary
+    return None
 
 
 def _render_registry_article(article: dict) -> str | None:
     content = article.get("available_content") or article.get("content", {})
-    report_summary = article.get("report_summary")
+    report_summary = registry_article_version_summary(article)
     appearances = article.get("appearances", [])
     pdf_occurrences = deduplicate_pdf_occurrences(article.get("pdf_occurrences", []))
     acquisition_observations = article.get("acquisition_observations", [])
     date_observations = article.get("date_observations", [])
-    current_version_has_appearance = any(
-        appearance.get("version_id") == article.get("current_version_id")
-        and appearance.get("summary") == report_summary
-        for appearance in appearances
-    )
     if not _registry_article_has_renderable_content({**article, "pdf_occurrences": pdf_occurrences}):
         return None
 
@@ -375,7 +397,7 @@ def _render_registry_article(article: dict) -> str | None:
                 + _article_citation(article, "article citation"),
             ]
         )
-    if report_summary and not current_version_has_appearance:
+    if report_summary:
         blocks.extend(
             [
                 "",
@@ -604,34 +626,41 @@ def _render_registry_meetings(meetings: list[dict]) -> str | None:
     blocks = ["# Meetings and key dates", ""]
     for item in meetings:
         start = len(blocks)
+        verified = item.get("verification_status") == "verified"
+        blocks.append("## " + " ".join(str(item.get("name") or "Key date").split()))
+        fields = approved_meeting_answer_fields(item) if verified else ()
         if item.get("origin") == "pdf_import":
-            blocks += ["## " + " ".join(str(item.get("name") or "Key date").split()), _meeting_date_text(item, "Date not provided"),
-                "Provenance: PDF observed record; " + item.get("verification_status", "unchecked")]
-            if item.get("owner_agent_verification"):
+            if verified:
+                blocks.extend(fields or ("Date not provided",))
+            else:
+                blocks.append(_meeting_date_text(item, "Date not provided"))
+            blocks.append("Provenance: PDF observed record; " + item.get("verification_status", "unchecked"))
+            if owner := item.get("owner_agent_verification"):
                 blocks.append("Public facts: owner-agent source verification; independently reviewed. Original PDF claims retain their separate disposition.")
-                owner = item["owner_agent_verification"]
-                location = owner["public_fields"].get("location")
-                if location:
-                    blocks.append("Location: " + location)
                 url = owner.get("final_url") or owner.get("source_url")
                 if url:
                     blocks.append("Source: [" + url + "](" + url + ")")
                 if owner.get("source_url") and owner["source_url"] != url:
                     blocks.append("Original PDF/source link: " + owner["source_url"])
+            elif verified and (url := item.get("collected_candidate_source_url")):
+                blocks.append("Source: [checked source](" + url + ")")
             for observation in item.get("pdf_observations") or [item]:
                 blocks += observation_blocks(observation)
             blocks.append("")
         else:
-            blocks += ["## " + " ".join(item["name"].split()), "Date(s): " + str(item.get("start_date") or item.get("raw_time_text") or "Unknown"),
-                item.get("relevance_reason") or "", "Status: " + str(item.get("status") or "Unknown")]
+            if verified:
+                blocks.extend(fields)
+            else:
+                blocks += ["Date(s): " + str(item.get("start_date") or item.get("raw_time_text") or "Unknown"),
+                    item.get("relevance_reason") or "", "Status: " + str(item.get("status") or "Unknown")]
+                blocks += [label + ": " + str(item[field]) for field, label in (
+                    ("end_date", "End date"), ("deadline_date", "Deadline"), ("deadline_type", "Deadline type"),
+                    ("organizer", "Host"), ("location", "Location")) if item.get(field)]
+                blocks.extend(approved_meeting_schedule_fields(item))
             if item.get("authority") == "human_override":
                 blocks.append("Date authority: human_override; source not verified; instruction reference: " + item["instruction_reference"])
             if item.get("owner_agent_verification"):
                 blocks.append("Public facts: owner-agent source verification; independently reviewed.")
-            blocks += [label + ": " + str(item[field]) for field, label in (
-                ("end_date", "End date"), ("deadline_date", "Deadline"), ("deadline_type", "Deadline type"),
-                ("organizer", "Host"), ("location", "Location"), ("timezone", "Timezone"),
-                ("online_url", "Online URL")) if item.get(field)]
             checked_url = _reviewed_checked_source_url(item)
             if checked_url:
                 blocks.append("Source: [checked source](" + checked_url + ")")

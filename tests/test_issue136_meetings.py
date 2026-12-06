@@ -111,6 +111,66 @@ def _candidate(**changes):
     return value
 
 
+def test_meeting_extraction_scopes_candidates_to_new_event_sources(tmp_path):
+    from climate_registry.content_enrichment import bind_current_body
+    from climate_registry.information_checks import _writer
+    from climate_registry.publication import migrate_publication, snapshot_entity, stage_snapshot
+
+    names = ("Previous Climate Panel", "Adaptation Finance Panel", "Insurance Resilience Panel")
+    bodies = [f"{name} will take place on June 10, 2027." for name in names]
+    database = _database(tmp_path, [])
+    migrate_publication(database, tmp_path / "backups", apply=True)
+    items = [_stored_item(f"https://climate.example.com/panels/{index}", body, "2026-01-05T00:00:00Z")
+             for index, body in enumerate(bodies)]
+    previous_batch = _stored_batch("previous", "2026-01-05", "2026-01-05T00:00:00Z", items[0])
+    current_batch = _stored_batch("current", "2026-01-05", "2026-01-05T00:00:00Z", items[1])
+    current_batch["items"].append(items[2])
+    store_acquisition_batch(database, previous_batch)
+    store_acquisition_batch(database, current_batch)
+    candidates = {
+        body: _candidate(name=name, event_type="meeting", organizer=None, end_date=None, raw_time_text=None,
+            location=None, online_url=None, deadline_type=None, deadline_date=None, deadline_evidence=None,
+            date_evidence="June 10, 2027", relevance_reason=None)
+        for name, body in zip(names, bodies)
+    }
+    options = dict(prompt_text="exact meeting dates", prompt_version="v1", provider="fixture", model="fixture")
+    previous = process_batch(database, "previous", **options,
+        extractor=lambda request: {"events": [candidates[request["article_body"]]]})
+    assert previous["status"] == "succeeded"
+    with _writer(database) as connection:
+        article_id = connection.execute("SELECT article_id FROM articles WHERE canonical_url=?", (items[0]["url"],)).fetchone()[0]
+        connection.execute("UPDATE articles SET current_content_version_id=NULL WHERE article_id=?", (article_id,))
+        article = snapshot_entity(connection, "article", article_id)
+        bind_current_body(article)
+        body_candidate = stage_snapshot(connection, article)
+
+    def pointers():
+        with sqlite3.connect(database) as connection:
+            return {(kind, identity): (latest, published, visible) for kind, identity, latest, published, visible
+                    in connection.execute("SELECT entity_kind,entity_id,latest_candidate_sha256,published_candidate_sha256,is_visible FROM registry_publication")}
+
+    original = pointers()
+    assert original["article", article_id][0] == body_candidate
+
+    def partial(request):
+        if request["article_body"] == bodies[-1]:
+            raise RuntimeError("fixture extractor failed")
+        return {"events": [candidates[request["article_body"]]]}
+
+    first = process_batch(database, "current", **options, extractor=partial)
+    assert first["status"] == "partial"
+    after_partial = pointers()
+    assert {key: after_partial[key] for key in original} == original
+    assert [kind for kind, _ in after_partial.keys() - original.keys()] == ["meeting"]
+
+    retried = process_batch(database, "current", **options, retry_failed=True,
+        extractor=lambda request: {"events": [candidates[request["article_body"]]]})
+    assert retried["status"] == "succeeded"
+    after_retry = pointers()
+    assert {key: after_retry[key] for key in after_partial} == after_partial
+    assert [kind for kind, _ in after_retry.keys() - after_partial.keys()] == ["meeting"]
+
+
 def _add_unavailable_item(database):
     connection = sqlite3.connect(database)
     connection.execute(

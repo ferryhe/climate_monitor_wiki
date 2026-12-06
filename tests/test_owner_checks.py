@@ -1969,6 +1969,312 @@ def test_native_schedule_proposal_only_checks_structural_evidence(change):
             validate_observation(target, entry)
 
 
+@pytest.mark.parametrize("case", [
+    "official_day", "verbal_schedule_before_day", "inline_venue", "participant_origin", "parent_identity", "other_venue",
+    "publication_date", "conditional", "month_only", "cancelled", "inherited_clock",
+    "inherited_timezone", "known_target_clock", "wrong_capture", "parent_programme", "opening_webcast",
+    "adjacent_condition", "withdrawn_update", "moved_update", "another_event_cancelled", "another_event_refs_track",
+    "titled_cancelled", "titled_rescheduled", "explicit_replacement", "competing_date",
+    "joint_organizers", "speaker_affiliation", "organizer_on_other_event",
+    "now_scheduled", "nested_cancellation", "nested_other_activity", "sibling_after_other_activity",
+    "cancelled_after_original_date", "dated_notice_section", "replacement_date_heading", "replacement_venue",
+    "venue_notice_section", "ambiguous_linked_notice", "distinct_activity_in_notice", "distinct_notice_heading",
+    "corroborating_schedule", "unlabeled_notice_heading", "bare_date_under_notice",
+    "attributed_cancellation", "emphasized_notice_heading", "attributed_foreign_activity",
+    "attributed_same_event_with_foreign_event", "foreign_activity_heading_with_target_reference",
+    "short_official_title", "short_changed_date", "short_attributed_cancellation", "short_same_corroboration",
+    "short_different_parent", "short_other_activity", "short_distinct_longer_name",
+    "short_alias_collision", "outer_short_title",
+    "short_bold_update", "short_linked_update", "short_documented_child_heading", "short_documented_child_sentence",
+    "short_documented_child_link", "short_unknown_child",
+    "short_documented_child_colon", "short_documented_child_dash", "short_documented_child_linked_colon",
+    "short_documented_child_nested_notice", "short_documented_child_and_track", "short_documented_child_other_parent",
+    "short_unknown_child_colon",
+    "short_programme_remarks", "short_programme_inaugural", "short_programme_footer", "short_programme_nested_role",
+    "short_documented_child_joint_subjects", "short_documented_child_attributed_subjects",
+    "short_documented_child_reversed_subjects", "short_documented_child_mixed_references",
+    "short_documented_child_scope_reference", "short_documented_child_time_range", "short_documented_child_shared_scope",
+    "short_documented_child_list_middle", "short_documented_child_list_no_oxford",
+    "short_documented_child_list_first", "short_documented_child_list_last",
+    "short_documented_child_list_scope", "short_documented_child_list_scope_before_group",
+    "short_documented_child_appositive_scope",
+    "short_documented_child_list_scope_last", "short_documented_child_scope_completed",
+    "short_documented_child_scope_modal_completed", "short_documented_child_timing_before_target",
+    "short_documented_child_scope_parenthesis_closed",
+    "short_documented_child_scope_modal_parenthetical_last", "short_documented_child_scope_modal_parenthetical_first",
+    "short_documented_child_scope_nested_parenthetical", "short_documented_child_scope_modal_outside",
+    "short_documented_child_scope_modal_without_parens", "short_documented_child_scope_parenthetical_with_predicate",
+    "short_documented_child_scope_parenthetical_unbalanced",
+])
+def test_native_owner_schedule_from_exact_event_day_without_clock(case):
+    from climate_registry.owner_checks import SCHEDULE_REVIEW_BASIS, validate_observation
+
+    url = "https://example.com/programme"
+    day = "13 November 2026"
+    name = "trade track of the Climate Policy Forum"
+    venue = "Convention Centre"
+    schedule = f"The {name} on {day} will bring together the participants"
+    if case == "verbal_schedule_before_day":
+        schedule = f"The {name} will take place on {day}"
+    if case == "publication_date":
+        schedule = f"The programme for the {name} was published on {day}"
+    if case == "conditional":
+        schedule = f"The {name} on {day} will bring together the participants if funding is approved"
+    if case in {"inline_venue", "participant_origin"}:
+        preposition = "at" if case == "inline_venue" else "for participants from"
+        schedule = f"The {name} will take place on {day} {preposition} {venue}"
+    if case == "month_only":
+        day = "November 2026"
+        schedule = f"The {name} in {day} will take place at the Convention Centre"
+    venue_context = f"Location\n\n{venue} - In-Person"
+    body = f"# Climate Policy Forum\n\nDate and time\n\n08:00–20:15 on 13 November 2026 +03\n\n{venue_context}\n\n{schedule}."
+    if case.startswith("short_"):
+        body = body.replace("Date and time", "Trade Track: Climate implementation\n\n"
+                            "**Trade Track: Climate implementation **\n\nDate and time", 1)
+    if case.startswith("short_programme_"):
+        body += ("\n\n## Programme\n\n08:00\n\n### Opening Ceremony\n\n"
+                 "#### Moderator\n\n### Inaugural Address by the COP31 President\n\n"
+                 "08:15 - 08:30\n\n### Opening Remarks\n\n### Disclaimer")
+    elif case.startswith("short_documented_child"):
+        body += "\n\n## Programme\n\n### Opening Ceremony\n\nOpening remarks will follow."
+    later_notice = {
+        "cancelled": f"The {name} has been cancelled.",
+        "adjacent_condition": "This schedule is subject to approval.",
+        "withdrawn_update": f"Update: The {name} will no longer take place.",
+        "moved_update": f"Update: The {name} has moved to 16 November 2026.",
+        "another_event_cancelled": "## Reception\n\nThe reception has been cancelled.",
+        "another_event_refs_track": f"The reception, a separate event following the {name}, has been cancelled.",
+        "titled_cancelled": f"## Update: {name}\n\nThis event has been cancelled.",
+        "titled_rescheduled": f"## Update: {name}\n\nThis event has been rescheduled for 16 November 2026.",
+        "explicit_replacement": f"Update: The {name} will instead take place on 16 November 2026.",
+        "competing_date": f"## Update: {name}\n\nThis event will take place on 16 November 2026.",
+        "now_scheduled": f"The {name} is now scheduled for 16 November 2026.",
+        "nested_cancellation": f"## Update: {name}\n\n### Cancellation notice\n\nThis event has been cancelled.",
+        "nested_other_activity": f"## Update: {name}\n\n### Reception\n\n#### Cancellation notice\n\nThis event has been cancelled.",
+        "cancelled_after_original_date": f"The {name}, scheduled for {day}, has been cancelled.",
+        "dated_notice_section": (f"## Update: {name}\n\n### Update (12 November 2026)"
+                                 "\n\nThis event has been cancelled."),
+        "replacement_date_heading": f"## New date for the {name}: 16 November 2026",
+        "replacement_venue": f"The {name} will take place on {day} at City Hall instead of {venue}.",
+        "venue_notice_section": f"## Update: {name}\n\n### Venue\n\nCity Hall",
+        "unlabeled_notice_heading": (f"## Update: {name}\n\n### Operational arrangements"
+                                     "\n\nThis event cannot take place as planned."),
+        "bare_date_under_notice": f"## Update: {name}\n\n### 16 November 2026",
+        "ambiguous_linked_notice": f"## Update: {name}\n\nThe organizers are reviewing alternative arrangements.",
+        "distinct_activity_in_notice": (f"## Update: {name}\n\nThe reception, a separate event following the {name},"
+                                        " has been cancelled."),
+        "distinct_notice_heading": (f"## Update: {name}\n\n### Cancellation notice for the reception"
+                                    "\n\nThis event has been cancelled."),
+        "corroborating_schedule": f"The {name} will take place on {day} at {venue}.",
+        "attributed_cancellation": f"The organizer confirms that the {name} has been cancelled.",
+        "emphasized_notice_heading": f"## Important: {name}\n\nThis event has been cancelled.",
+        "attributed_foreign_activity": f"The organizer confirms that the reception following the {name} has been cancelled.",
+        "attributed_same_event_with_foreign_event": (
+            f"The organizer confirms that the reception following the {name} has been cancelled, "
+            f"and that the {name} will take place on 16 November."
+        ),
+        "short_bold_update": ("## Update: **Trade Track**"
+                              "\n\nThis event has been rescheduled for 16 November 2026."),
+        "short_linked_update": ("## Update: [Trade Track](#programme)"
+                                "\n\nThis event has been rescheduled for 16 November 2026."),
+        "short_documented_child_heading": ("## Trade Track Opening Ceremony"
+                                          "\n\nThis opening ceremony has been cancelled."),
+        "short_documented_child_sentence": "The Trade Track opening ceremony has been cancelled.",
+        "short_documented_child_link": ("## Notice: [Trade Track Opening Ceremony](#opening-ceremony)"
+                                        "\n\nThis opening ceremony has been cancelled."),
+        "short_unknown_child": "The Trade Track opening ceremony has been cancelled.",
+        "short_documented_child_colon": ("## Trade Track: Opening Ceremony"
+                                         "\n\nThis opening ceremony has been cancelled."),
+        "short_documented_child_dash": ("## Trade Track — Opening Ceremony"
+                                        "\n\nThis opening ceremony has been cancelled."),
+        "short_documented_child_linked_colon": ("## [Trade Track: Opening Ceremony](#opening-ceremony)"
+                                                "\n\nThis opening ceremony has been cancelled."),
+        "short_documented_child_list_middle": ("## Trade Track: Opening Ceremony\n\n"
+                                               "The opening ceremony, the Trade Track, and Session 1 have been cancelled."),
+        "short_documented_child_list_no_oxford": ("## Trade Track: Opening Ceremony\n\n"
+                                                  "The opening ceremony, the Trade Track and Session 1 were cancelled."),
+        "short_documented_child_list_first": ("## Trade Track: Opening Ceremony\n\n"
+                                              "The Trade Track, the opening ceremony, and Session 1 have been cancelled."),
+        "short_documented_child_list_last": ("## Trade Track: Opening Ceremony\n\n"
+                                             "The opening ceremony, Session 1, and the Trade Track have been cancelled."),
+        "short_documented_child_list_scope": ("## Reception\n\nThe reception after the opening ceremony, "
+                                              "the Trade Track and Session 1 has been postponed."),
+        "short_documented_child_list_scope_last": (
+            "## Reception\n\nThe reception after the opening ceremony, Opening Remarks, "
+            "and the Trade Track has been postponed."
+        ),
+        "short_documented_child_scope_completed": (
+            "## Reception\n\nThe reception after the opening ceremony has been postponed, "
+            "and the Trade Track has been cancelled."
+        ),
+        "short_documented_child_scope_modal_completed": (
+            "## Reception\n\nThe reception after the opening ceremony will be postponed, "
+            "and the Trade Track has been cancelled."
+        ),
+        "short_documented_child_timing_before_target": (
+            "## Trade Track: Opening Ceremony\n\nAfter the opening ceremony, the Trade Track has been cancelled."
+        ),
+        "short_documented_child_scope_modal_parenthetical_last": (
+            "## Reception\n\nThe reception (after the opening ceremony, Opening Remarks, "
+            "and the Trade Track) will be postponed."
+        ),
+        "short_documented_child_scope_modal_parenthetical_first": (
+            "## Reception\n\nThe reception (after the Trade Track, the opening ceremony, "
+            "and Opening Remarks) will be postponed."
+        ),
+        "short_documented_child_scope_nested_parenthetical": (
+            "## Reception\n\nThe reception (after the opening ceremony (morning slot) "
+            "and the Trade Track) will be postponed."
+        ),
+        "short_documented_child_scope_modal_outside": (
+            "## Reception\n\nThe reception (after the opening ceremony), and the Trade Track will be postponed."
+        ),
+        "short_documented_child_scope_modal_without_parens": (
+            "## Reception\n\nThe reception after the opening ceremony and the Trade Track will be postponed."
+        ),
+        "short_documented_child_scope_parenthetical_with_predicate": (
+            "## Reception\n\nThe reception (after the Trade Track has been cancelled) will be postponed."
+        ),
+        "short_documented_child_scope_parenthetical_unbalanced": (
+            "## Reception\n\nThe reception (after the Trade Track and the opening ceremony will be postponed."
+        ),
+        "short_documented_child_scope_parenthesis_closed": (
+            "## Reception\n\nThe reception (after the opening ceremony), "
+            "and the Trade Track has been cancelled."
+        ),
+        "short_documented_child_list_scope_before_group": (
+            "## Trade Track: Opening Ceremony\n\nThe opening ceremony between the two speeches, "
+            "the Trade Track, and Session 1 have been cancelled."
+        ),
+        "short_documented_child_appositive_scope": ("## Trade Track: Opening Ceremony\n\n"
+                                                    "The opening ceremony, part of the Trade Track, was cancelled."),
+        "short_documented_child_joint_subjects": ("## Trade Track: Opening Ceremony"
+                                                 "\n\nThe opening ceremony and the Trade Track have been cancelled."),
+        "short_documented_child_attributed_subjects": ("## Trade Track: Opening Ceremony"
+                                                       "\n\nThe host confirms that both the Opening Ceremony and the Trade Track"
+                                                       " have been cancelled."),
+        "short_documented_child_reversed_subjects": ("## Trade Track: Opening Ceremony"
+                                                     "\n\nThe host confirms that both the Trade Track and the opening ceremony"
+                                                     " were cancelled."),
+        "short_documented_child_mixed_references": (
+            f"## Trade Track: Opening Ceremony\n\nThe reception after the {name} and the Trade Track have been cancelled."
+        ),
+        "short_documented_child_scope_reference": ("## Trade Track: Opening Ceremony"
+                                                   "\n\nThe opening ceremony of the Trade Track has been cancelled."),
+        "short_documented_child_time_range": ("## Reception"
+                                              "\n\nThe reception between the opening ceremony and the Trade Track was cancelled."),
+        "short_documented_child_shared_scope": ("## Reception"
+                                                "\n\nThe reception following the opening ceremony and the Trade Track has been postponed."),
+        "short_documented_child_nested_notice": ("## Update: Trade Track\n\n### Trade Track: Opening Ceremony"
+                                                 "\n\nThis opening ceremony has been cancelled."),
+        "short_documented_child_and_track": ("The Trade Track: Opening Ceremony has been cancelled;"
+                                             " the Trade Track has moved to 16 November 2026."),
+        "short_documented_child_other_parent": ("# Other Forum\n\n## Trade Track: Opening Ceremony"
+                                                "\n\nThis opening ceremony has been cancelled."),
+        "short_programme_remarks": "## Trade Track: Opening Remarks\n\nThis item has been cancelled.",
+        "short_programme_inaugural": ("## Trade Track: Inaugural Address by the COP31 President"
+                                      "\n\nThis item has been cancelled."),
+        "short_programme_footer": "## Trade Track: Disclaimer\n\nThis event has been cancelled.",
+        "short_programme_nested_role": "## Trade Track: Moderator\n\nThis event has been cancelled.",
+        "short_unknown_child_colon": ("## Trade Track: Opening Ceremony"
+                                      "\n\nThis opening ceremony has been cancelled."),
+        "short_changed_date": "## Update: Trade Track\n\nThe Trade Track will now take place on 16 November 2026.",
+        "short_attributed_cancellation": "The organizer confirms that the Trade Track has been cancelled.",
+        "short_same_corroboration": f"The Trade Track will take place on {day} at {venue}.",
+        "short_different_parent": "The Trade Track of the Other Forum will take place on 16 November 2026.",
+        "short_other_activity": "The organizers confirm that the reception following the Trade Track has been postponed.",
+        "short_distinct_longer_name": "## Regional Trade Track\n\nThis event has been cancelled.",
+        "short_alias_collision": ("# Other Forum\n\n## Trade Track: Independent programme"
+                                  "\n\n## Update: Trade Track\n\nThis event has been cancelled."),
+        "outer_short_title": ("# Other Forum\n\n## Trade Track: Independent programme"
+                              "\n\n## Update: Trade Track\n\nThis event has been cancelled."),
+        "foreign_activity_heading_with_target_reference": (
+            f"## Important: reception following the {name}\n\nThis event has been cancelled."
+        ),
+        "sibling_after_other_activity": (f"## Update: {name}\n\n### Reception\n\nThe reception is separate."
+            "\n\n### Revised dates\n\nThis event has now been scheduled for 16 November 2026."),
+    }
+    if case in later_notice:
+        body += "\n\n" + later_notice[case]
+    official_organizer = "Finance Office and the Trade Ministry"
+    organizer_context = {
+        "joint_organizers": f"The trade programme, organized jointly by the {official_organizer}, continues below.",
+        "speaker_affiliation": "Panelist Name, World Trade Organization (WTO).",
+        "organizer_on_other_event": f"The reception is organized by the {official_organizer}.",
+    }
+    if case in organizer_context:
+        body += "\n\n" + organizer_context[case]
+    if case in {"parent_programme", "opening_webcast"}:
+        link = f"https://example.com/{case}"
+        label = "Download programme" if case == "parent_programme" else "Opening Ceremony webcast"
+        link_context = f"[{label}]({link})"
+        body += f"\n\n{link_context}"
+    if case == "other_venue":
+        body += "\n\n## Another activity\n\nLocation\n\nRoom 4"
+        venue = "Room 4"
+        venue_context = "Location\n\nRoom 4"
+    raw = body.encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    fields = {"name": "Climate Policy Forum" if case == "parent_identity" else name,
+              "start_date": "2026-11-13", "date_precision": "day", "raw_date": day,
+              "location": venue, "event_type": "meeting", "status": "scheduled"}
+    target = {"check_kind": "meetings", "entity_kind": "meeting",
+              "source_url": url, "source_binding": {"source_url": url,
+              "content_sha256": "0" * 64 if case == "wrong_capture" else sha},
+              "fields": dict(fields)}
+    proofs = {key: {"value": value, "excerpt": value, "record_context": schedule}
+              for key, value in fields.items()}
+    for key in ("start_date", "date_precision"):
+        proofs[key]["excerpt"] = day
+    for key in ("event_type", "status"):
+        proofs[key]["excerpt"] = schedule
+    proofs["location"].update(excerpt=venue_context.splitlines()[-1], record_context=venue_context)
+    if case in {"inline_venue", "participant_origin"}:
+        proofs["location"].update(excerpt=venue, record_context=schedule)
+    if case in {"inherited_clock", "inherited_timezone"}:
+        key, value = ("raw_time_text", "08:00–20:15") if case == "inherited_clock" else ("event_timezone", "+03")
+        fields[key] = value
+        proofs[key] = {"value": value, "excerpt": value, "record_context": "08:00–20:15 on 13 November 2026 +03"}
+    if case in {"parent_programme", "opening_webcast"}:
+        fields["online_url"] = link
+        proofs["online_url"] = {"value": link, "excerpt": link, "record_context": link_context}
+    if case in organizer_context:
+        organizer = "World Trade Organization (WTO)" if case == "speaker_affiliation" else official_organizer
+        fields["organizer"] = organizer
+        target["fields"]["organizer"] = official_organizer
+        proofs["organizer"] = {"value": organizer, "excerpt": organizer, "record_context": organizer_context[case]}
+    if case == "known_target_clock":
+        target["fields"]["raw_time_text"] = "10:00–11:00"
+    entry = {"target": target, "capture": {"text": body, "title": name, "tool": "fixture",
+             "captured_at": "2026-11-15T00:00:00Z", "requested_url": url, "final_url": url,
+             "sha256": sha, "bytes_base64": base64.b64encode(raw).decode()},
+             "public_fields": fields, "field_evidence": proofs, "access_status": "accessible",
+             "excluded_fields": ["raw_time_text"] if case == "known_target_clock" else [],
+             "original_comparisons": {key: {"status": "supported"} for key in target["fields"]},
+             "schedule_review": {"basis": SCHEDULE_REVIEW_BASIS, "reason": "Exact trade track wording."}}
+
+    if case in {"official_day", "verbal_schedule_before_day", "inline_venue", "another_event_cancelled",
+                "another_event_refs_track", "joint_organizers", "nested_other_activity",
+                "distinct_activity_in_notice", "distinct_notice_heading", "corroborating_schedule",
+                "attributed_foreign_activity", "foreign_activity_heading_with_target_reference",
+                "short_official_title", "short_same_corroboration", "short_different_parent", "short_other_activity",
+                "short_distinct_longer_name", "outer_short_title", "short_documented_child_heading",
+                "short_documented_child_sentence", "short_documented_child_link", "short_documented_child_colon",
+                "short_documented_child_dash", "short_documented_child_linked_colon",
+                "short_documented_child_nested_notice", "short_programme_remarks", "short_programme_inaugural",
+                "short_documented_child_scope_reference", "short_documented_child_time_range",
+                "short_documented_child_shared_scope", "short_documented_child_list_scope",
+                "short_documented_child_appositive_scope", "short_documented_child_list_scope_last",
+                "short_documented_child_scope_modal_parenthetical_last", "short_documented_child_scope_modal_parenthetical_first",
+                "short_documented_child_scope_nested_parenthetical"}:
+        result = validate_observation(target, entry)
+        assert result["public_fields"] == fields
+        assert result["verification_status"] == "unchecked" and result["schedule_review_required"]
+    else:
+        with pytest.raises(ValueError, match="exact native event"):
+            validate_observation(target, entry)
+
+
 @pytest.mark.skipif(__import__('os').name == 'nt', reason='Existing native meeting fixture imports POSIX API management')
 @pytest.mark.parametrize(("announcement", "later_notice", "same_event", "schedule_supported"), [
     ("Our panel will explore financing adaptation.", "## Related activities\n\nThe other workshop has been cancelled.",
@@ -2600,9 +2906,10 @@ def test_owner_actual_api_hides_metadata_and_keeps_reviewed_linked_date(tmp_path
 
 
 @pytest.mark.parametrize("date_scope,quote,expected", [
-    ({"start_date": "2027-06-10", "end_date": "2027-06-12", "date_precision": "day"}, "10–12 June 2027", "2027-06-10 to 2027-06-12 (precision: day)"),
-    ({"start_date": "2027-06", "date_precision": "month"}, "June 2027", "2027-06 (precision: month)"),
-    ({"deadline_date": "2027-05-01", "date_precision": "day"}, "1 May 2027", "Deadline: 2027-05-01"),
+    ({"start_date": "2027-06-10", "end_date": "2027-06-12", "date_precision": "day"}, "10–12 June 2027",
+        ("Date(s): 2027-06-10", "End date: 2027-06-12", "Date precision: day")),
+    ({"start_date": "2027-06", "date_precision": "month"}, "June 2027", ("Date(s): 2027-06", "Date precision: month")),
+    ({"deadline_date": "2027-05-01", "date_precision": "day"}, "1 May 2027", ("Deadline: 2027-05-01", "Date precision: day")),
 ])
 def test_owner_wiki_uses_supported_structured_dates_without_excluded_raw_text(tmp_path, monkeypatch, date_scope, quote, expected):
     from climate_registry.wiki import render_runtime_registry
@@ -2625,16 +2932,16 @@ def test_owner_wiki_uses_supported_structured_dates_without_excluded_raw_text(tm
     check(reader)
     with reader.public_snapshot(): check(reader)
     pages = public_wiki_pages(database)
-    assert expected in pages["registry-meetings.md"]
+    assert all(line in pages["registry-meetings.md"].splitlines() for line in expected)
     assert "Date not provided" not in pages["registry-meetings.md"] and "Verified primary observation" not in json.dumps(pages)
     runtime = render_runtime_registry(tmp_path/"runtime", web_database=None, pdf_database=database,
         manifest={"web_items": [], "pdf_occurrence_ids": [], "pdf_calendar_occurrence_ids": ["target-occ"]})
-    assert expected in runtime["registry-meetings.md"]
+    assert all(line in runtime["registry-meetings.md"].splitlines() for line in expected)
     root = tmp_path/"static"; (root/"wiki").mkdir(parents=True)
     export_public_snapshot(database, root/"wiki/public-registry.json")
     static = RegistryReader.from_public_export(root)
     check(static)
-    assert expected in static.static_snapshot["wiki_pages"]["registry-meetings.md"]
+    assert all(line in static.static_snapshot["wiki_pages"]["registry-meetings.md"].splitlines() for line in expected)
     assert "Verified primary observation" not in json.dumps(_range_source(reader, "2027-05-01", "2027-05-14"))
     if __import__('os').name != 'nt':
         import api_server

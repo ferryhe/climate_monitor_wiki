@@ -122,15 +122,22 @@ def _open(database: str | Path, *, write: bool = False) -> sqlite3.Connection:
 
 
 @contextmanager
-def _registry_writer(database):
+def _registry_writer(database, *, entities=None):
     from climate_registry.persistent import _exclusive_database_lock
-    from climate_registry.publication import stage_entities
+    from climate_registry.publication import _identity_aliases, canonical_entity, stage_entities
     with _exclusive_database_lock(Path(database)):
         connection = _open(database, write=True)
         try:
             with connection:
                 yield connection
-                stage_entities(connection)
+                if entities is None:
+                    stage_entities(connection)
+                elif entities:
+                    aliases = _identity_aliases(connection)
+                    stage_entities(connection, entities={
+                        canonical_entity(connection, kind, entity_id, identity_aliases=aliases)
+                        for kind, entity_id in entities
+                    })
                 from climate_registry.display import refresh_display
                 refresh_display(connection)
         finally:
@@ -1183,9 +1190,16 @@ def _record_event_material(connection, event, state, source, version, recorded_a
 
 
 def _refresh_event_states(
-    connection: sqlite3.Connection, run_id: str, observed_at: str,
-) -> None:
+    connection: sqlite3.Connection, run_id: str, item: Mapping[str, Any], observed_at: str,
+    event_ids: set[str], previous_sources: Sequence[Mapping[str, Any]],
+) -> set[str]:
+    if not event_ids:
+        return set()
     rows = list(connection.execute("SELECT * FROM climate_events ORDER BY event_id"))
+    previous = {row["event_id"]: dict(row) for row in rows}
+    previous_articles: dict[str, set[str]] = {}
+    for source in previous_sources:
+        previous_articles.setdefault(source["event_id"], set()).add(source["article_id"])
     states = {
         row["event_id"]: _resolved_event_state(
             _active_event_candidates(connection, row["event_id"]),
@@ -1201,17 +1215,30 @@ def _refresh_event_states(
         }
         for event_id in states
     }
-    event_ids = list(states)
-    for index, event_id in enumerate(event_ids):
-        for peer_id in event_ids[index + 1:]:
-            if articles[event_id].isdisjoint(articles[peer_id]) and _ambiguous_identity(
+    affected = event_ids.copy()
+    all_ids = list(states)
+    for index, event_id in enumerate(all_ids):
+        for peer_id in all_ids[index + 1:]:
+            current_conflict = articles[event_id].isdisjoint(articles[peer_id]) and _ambiguous_identity(
                 states[event_id], states[peer_id],
-            ):
+            )
+            if current_conflict:
                 states[event_id]["needs_confirmation"] = 1
                 states[peer_id]["needs_confirmation"] = 1
+            if (event_id in event_ids or peer_id in event_ids) and (
+                current_conflict or (
+                    event_id in previous_articles and peer_id in previous_articles
+                    and previous_articles[event_id].isdisjoint(previous_articles[peer_id])
+                    and _ambiguous_identity(previous[event_id], previous[peer_id])
+                )
+            ):
+                affected.update((event_id, peer_id))
 
+    changed_ids = event_ids.copy()
     for row in rows:
         event_id = row["event_id"]
+        if event_id not in affected:
+            continue
         state = states[event_id]
         previous = {key: row[key] for key in _EVENT_STATE_KEYS}
         recorded = connection.execute(
@@ -1224,7 +1251,9 @@ def _refresh_event_states(
                 AND ri.article_id=s.article_id AND ri.content_version_id=s.content_version_id
             LEFT JOIN acquisition_items ai ON ai.acquisition_item_id=ri.acquisition_item_id
             WHERE s.event_id=? ORDER BY s.observed_at,s.event_source_id""",(event_id,)))
-        current_sources=[source for source in sources if source["meeting_run_id"]==run_id]
+        current_sources = [source for source in sources if (
+            source["meeting_run_id"], source["article_id"], source["content_version_id"],
+        ) == (run_id, item["article_id"], item["content_version_id"])]
         if current_sources and recorded is not None and not connection.execute("SELECT 1 FROM knowledge_versions WHERE entity_kind='meeting' AND entity_id=?",(event_id,)).fetchone():
             prior=next((source for source in reversed(sources) if source["meeting_run_id"]!=run_id),None)
             if prior is not None:
@@ -1236,6 +1265,7 @@ def _refresh_event_states(
                     old_at=observed_at
                 _record_event_material(connection,row,previous,prior,int(row["record_version"]),old_at)
         if changed:
+            changed_ids.add(event_id)
             connection.execute(
                 """UPDATE climate_events SET record_version=?, name=?, event_type=?, organizer=?, status=?,
                    date_precision=?, start_date=?, end_date=?, raw_time_text=?, event_timezone=?, location=?,
@@ -1249,6 +1279,7 @@ def _refresh_event_states(
             )
         for source in current_sources:
             _record_event_material(connection,row,state,source,version,observed_at)
+    return changed_ids
 
 
 def _store_candidate(
@@ -1613,24 +1644,29 @@ def _process_batch(
                     "prompt": prompt_text,
                 }
                 candidates = validate_extraction(extractor(request), body=item["markdown_content"])
-                with _registry_writer(database) as connection:
+                affected_entities = set()
+                with _registry_writer(database, entities=affected_entities) as connection:
                     historical_sources = [dict(row) for row in connection.execute(
-                        """SELECT event_id, content_version_id, candidate_json, interpretation_seq
+                        """SELECT event_id, article_id, content_version_id, candidate_json, interpretation_seq
                            FROM climate_event_sources"""
                     )]
-                    for ordinal, candidate in enumerate(candidates, 1):
+                    touched = {
                         _store_candidate(
                             connection, run_id, item, candidate, _now(),
                             candidate_ordinal=ordinal, historical_sources=historical_sources,
                         )
-                    _refresh_event_states(connection, run_id, _now())
+                        for ordinal, candidate in enumerate(candidates, 1)
+                    }
+                    affected_entities.update(("meeting", event_id) for event_id in _refresh_event_states(
+                        connection, run_id, item, _now(), touched, historical_sources,
+                    ))
                     connection.execute(
                         """UPDATE meeting_run_items SET status='succeeded', candidate_count=?,
                            error_message=NULL, processed_at=? WHERE meeting_run_id=? AND acquisition_item_id=?""",
                         (len(candidates), _now(), run_id, item["acquisition_item_id"]),
                     )
             except Exception as exc:
-                with _registry_writer(database) as connection:
+                with _registry_writer(database, entities=set()) as connection:
                     connection.execute(
                         """UPDATE meeting_run_items SET status='failed', error_message=?, processed_at=?
                            WHERE meeting_run_id=? AND acquisition_item_id=?""",

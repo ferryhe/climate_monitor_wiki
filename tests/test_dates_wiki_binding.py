@@ -1,4 +1,5 @@
 from copy import deepcopy
+from hashlib import sha256
 
 from agentic_wiki.wiki_agent import AgenticWikiResponder, WikiKnowledgeBase
 from climate_registry import acceptance
@@ -192,3 +193,33 @@ def test_dates_same_title_preserves_both_approved_events_in_search_and_chat(tmp_
     answer = responder.answer(question, answer_mode="brief")
     assert {source["entity_id"] for source in answer["sources"] if source.get("entity_id")} == {"source", "target"}
     assert all(month + " 2027" in answer["text"] for month in ("June", "September"))
+
+    controlled = responder.answer(f"Compare both meeting dates for the {name}, June and September 2027", answer_mode="brief")
+    assert controlled["text"].startswith("### Approved source evidence")
+    citations = {source["entity_id"]: source for source in controlled["sources"] if source.get("entity_id")}
+    selected = {"entity_kind": "pdf_meeting", "entity_id": "target"}
+    frozen = acceptance.freeze_target(database, [{**selected,
+        "candidate_sha256": citations["target"]["published_candidate_sha256"]}])
+    observed = acceptance.observe_rag(responder.kb, [{**selected, "query": question}])
+    observed["activation"] = _observation(frozen)["activation"]
+    query, = observed["queries"]
+    current = next(hit for hit in query["hits"] if hit.get("entity_id") == "target")
+    query.update(answer=controlled["text"], citations=list(citations.values()), hits=[current])
+    result = acceptance.check_surface(frozen, "chat", _capture(tmp_path, observed, name="same-name-peer"))
+    assert result["status"] == "fixture_match", result["gaps"]
+
+    query["citations"] = [citations["target"], {**citations["source"],
+        "published_candidate_sha256": citations["target"]["published_candidate_sha256"]}]
+    wrong = acceptance.check_surface(frozen, "chat", _capture(tmp_path, observed, name="same-name-wrong-peer"))
+    assert wrong["status"] != "fixture_match"
+
+
+def test_context_dates_page_must_match_one_complete_current_capture():
+    dates = "# Meetings and key dates\n\n## Annual forum\nDate(s): 2027-06-10\n"
+    target = {"meeting_context_page_sha256": sha256(dates.encode()).hexdigest()}
+    document = {"page": DATES_WIKI_PAGE, "role": "current", "complete": True, "markdown": dates}
+
+    assert acceptance._captured_dates_context(target, {"dates": document}) == dates
+    assert not acceptance._captured_dates_context(target, {"dates": document, "copy": dict(document)})
+    for invalid in ({"role": "history"}, {"complete": False}, {"markdown": dates.replace("06-10", "06-11")}):
+        assert not acceptance._captured_dates_context(target, {"dates": {**document, **invalid}})

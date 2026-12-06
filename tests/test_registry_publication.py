@@ -3974,7 +3974,9 @@ def test_approved_native_meeting_wiki_and_live_render_rag_keep_fields_with_pendi
     path=wiki/"public-registry.json";export_public_snapshot(database,path)
     artifact=json.loads(path.read_text(encoding="utf-8"))
     markdown=artifact["wiki_pages"]["registry-meetings.md"]
-    for text in ("Source: [https://example.com/1]", "Online URL: https://example.com/register", "Location: New York", "Deadline: 2027-05-01", "End date: 2027-06-12", "Host: Example"):
+    for text in ("Source: [https://example.com/1]", "Online URL: [Open participation link](https://example.com/register)",
+            "Location: New York", "Registration deadline: 2027-05-01", "End date: 2027-06-12", "Host: Example",
+            "Date precision: day", "Event type: summit", "Recorded status: scheduled", "Relevance: Climate risk agenda"):
         assert text in markdown
     rendered=tmp_path/"render.sqlite3"
     with sqlite3.connect(rendered) as db:apply_migrations(db)
@@ -4979,6 +4981,7 @@ def _approved_pdf_pair(tmp_path, monkeypatch, *, legacy_target_state=None):
 
 
 def test_reviewed_pdf_identity_merges_global_but_keeps_both_report_observations(tmp_path, monkeypatch):
+    from climate_registry.acceptance import freeze_target
     from climate_registry.publication import export_public_snapshot
     database = _approved_pdf_pair(tmp_path, monkeypatch)
     reader = _reader(database,tmp_path)
@@ -5016,6 +5019,15 @@ def test_reviewed_pdf_identity_merges_global_but_keeps_both_report_observations(
     assert artifact["meeting_records"][0]["collected_candidate_source_url"] == "https://example.org/exact-event"
     markdown=artifact["wiki_pages"]["registry-meetings.md"]
     assert markdown.count("## IAIS Annual Conference 2027\n") == 1
+    assert "Location: target verified location" in markdown and "Location: source verified location" not in markdown
+    assert "Source: [checked source](https://example.org/exact-event)" in markdown
+    frozen = freeze_target(database)
+    entries = {row["entity_id"]: row for row in frozen["entities"] if row["entity_kind"] == "pdf_meeting"}
+    assert entries["target"]["facts"]["location"] is None
+    assert entries["target"]["serving_entity"] == ["pdf_meeting", "target"]
+    assert entries["target"]["retrieval_facts"]["location"] == "target verified location"
+    assert entries["source"]["serving_entity"] == ["pdf_meeting", "source"]
+    assert entries["source"]["retrieval_facts"]["location"] is None
     for document,page in (("f"*64,9),("a"*64,12)):
         assert "SHA-256: "+document+"; page "+str(page) in markdown
     monkeypatch.setenv("CLIMATE_REGISTRY_STATIC_SNAPSHOT","1")

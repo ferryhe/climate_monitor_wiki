@@ -82,6 +82,21 @@ def group_pdf_articles(items):
     return grouped
 
 
+def article_card_sources(core, pdf):
+    """Build the same core/PDF cards for listing and its independent inventory."""
+    originals = {"article:" + item["article_id"]: item for item in core}
+    imports = group_pdf_articles(pdf)
+    for key in originals.keys() | imports.keys():
+        original, imported = originals.get(key), imports.get(key)
+        if original is None:
+            merged = filter_pdf_articles([imported])[0]
+        else:
+            merged = {**original, "source_kind": "registry"}
+            if imported:
+                merged.update(source_label="Registry · PDF import", pdf_occurrence_count=len(imported["occurrences"]))
+        yield key, original, imported, merged
+
+
 def sort_reports_by_email_date(items, email_dates=None):
     email_dates = email_dates or {}
     output = []
@@ -118,24 +133,12 @@ class RegistryListProjection:
                 CREATE TABLE publishers (include_pdf INTEGER, position INTEGER, card TEXT);
             """)
             # The legacy SQL `url` column is a private row key, never a source URL.
-            by_url = {"article:" + item["article_id"]: item for item in core}
-            pdf_by_url = group_pdf_articles(pdf)
             category_items = []
-            for url in by_url.keys() | pdf_by_url.keys():
-                original = by_url.get(url)
-                imported = pdf_by_url.get(url)
+            for url, original, imported, merged in article_card_sources(core, pdf):
                 core_item = ({key: value for key, value in original.items() if key not in {"appearances", "source_id"}}
                     if original else None)
-                if core_item is not None:
-                    merged = dict(core_item, source_kind="registry")
-                    if imported:
-                        merged.update(source_label="Registry · PDF import", pdf_occurrence_count=len(imported["occurrences"]))
-                    if not merged.get("is_activity"):
-                        category_items.append(merged)
-                else:
-                    merged = filter_pdf_articles([imported])[0]
-                    if not merged.get("is_activity"):
-                        category_items.append(merged)
+                if not merged.get("is_activity"):
+                    category_items.append(merged)
                 card = {key: value for key, value in merged.items() if key in ARTICLE_FIELDS}
                 card["publication_date"] = card.get("publication_date") or None
                 card["collected_at"] = card.get("collected_at") or None

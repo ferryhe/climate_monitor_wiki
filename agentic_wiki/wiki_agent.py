@@ -401,6 +401,43 @@ def _strip_markdown(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _approved_pdf_observation_summary(markdown: str) -> str:
+    """Read the summary paragraph from a single approved PDF observation page."""
+    parts = markdown.strip().split("\n\n")
+    if (len(parts) < 4 or not parts[0].startswith("# ")
+            or not re.fullmatch(r"## PDF report observation: pdf-article-occurrence-[A-Za-z0-9_-]+", parts[1])
+            or "\n## " in markdown[markdown.find(parts[1]) + len(parts[1]):]
+            or not any(part.startswith(("Approved reviewed summary.\n",
+                "Owner-agent source-supported public summary; independently reviewed. ")) for part in parts[3:])):
+        return ""
+    return _strip_markdown(parts[2])
+
+
+def _approved_registry_article_summary(markdown: str) -> str:
+    """Read the generated current summary section from a public Registry article page."""
+    for section in ("Article semantic summary", "Registry article-version summary"):
+        matches = re.findall(rf"(?ms)^## {section}\n\n((?:(?!^## ).)+?)\n\n^Provenance: [^\n]+", markdown)
+        if len(matches) == 1:
+            return _strip_markdown(matches[0])
+    return ""
+
+
+def _approved_monthly_pdf_quote(chunk, index, budget):
+    from .article_citations import approved_pdf_publication_month
+
+    month = approved_pdf_publication_month(chunk.date_metadata, chunk.path)
+    if not month:
+        return None
+    summary = _approved_pdf_observation_summary(chunk.markdown)
+    visible_date = f"Published in {month}. [{index}]"
+    quote = f"> {summary} [{index}]" if summary else ""
+    if quote and len(quote) <= budget:
+        dated_quote = f"{visible_date}\n\n{quote}"
+        return dated_quote if len(dated_quote) <= budget else quote
+    pointer = f"{visible_date} See the cited source for the full approved summary."
+    return pointer if len(pointer) <= budget else visible_date
+
+
 def _tokens(text: str) -> list[str]:
     values: list[str] = []
     for match in TOKEN_RE.finditer(text.lower()):
@@ -1207,7 +1244,7 @@ class WikiKnowledgeBase:
             if "content_date" in presentation:
                 from climate_registry.article_dates import CONTENT_DATE_FIELDS
                 doc.date_metadata = {key: value for key, value in presentation.items()
-                    if key in CONTENT_DATE_FIELDS or key == "published_candidate_sha256"}
+                    if key in CONTENT_DATE_FIELDS or key in {"published_candidate_sha256", "source_dates", "change_note"}}
                 doc.date = presentation["content_date"] or ""
         return doc
 
@@ -2674,19 +2711,26 @@ class AgenticWikiResponder:
     def _offline_executive_answer(self, question: str, hits: list[SearchHit]) -> str:
         requested_dates = _requested_dates(question, self.kb.latest_date)
         if not requested_dates:
+            leading = hits[0].chunk
+            overview = _shorten(leading.text, 420)
+            approved_quote = _approved_monthly_pdf_quote(leading, 1, len(overview))
             lines = [
                 "I found relevant evidence, but no OpenAI API key is configured, so this is a structured extractive report.",
                 "",
                 "Executive Summary:",
-                _shorten(hits[0].chunk.text, 420),
+                approved_quote or overview,
                 "",
                 "Major Themes:",
             ]
             for index, hit in enumerate(hits[:5], start=1):
-                lines.append(
-                    f"- [{index}] {hit.chunk.path}: "
-                    f"{_evidence_excerpt(hit.chunk.text, 220, citation_text=hit.chunk.markdown)}"
-                )
+                preview = _evidence_excerpt(hit.chunk.text, 220, citation_text=hit.chunk.markdown)
+                quote = _approved_monthly_pdf_quote(hit.chunk, index, len(preview))
+                if quote is not None:
+                    if index == 1:
+                        quote = f"See the cited source. [{index}]"
+                    lines.extend([f"- {hit.chunk.path}:", quote])
+                else:
+                    lines.append(f"- [{index}] {hit.chunk.path}: {preview}")
             lines.append("")
             lines.append("Set OPENAI_API_KEY in .env to enable synthesized reports.")
             return "\n".join(lines)
@@ -2761,6 +2805,24 @@ class AgenticWikiResponder:
         answer_mode: AnswerMode,
     ) -> str:
         del language  # Current offline mode is English-only in practice.
+        from .article_citations import approved_pdf_publication_month, approved_publication_answer, publication_source
+
+        if (answer_mode in {"brief", "executive"} and hits
+                and approved_pdf_publication_month(hits[0].chunk.date_metadata, hits[0].chunk.path)
+                and not _requested_dates(question, self.kb.latest_date)):
+            # A source-focused answer can use the original preview allowance for approved evidence.
+            # Generic index previews add no facts about this report.
+            evidence_hits = hits[:5]
+            limit = 240 if answer_mode == "brief" else 220
+            budget = sum(len(hit.preview(limit)) for hit in evidence_hits)
+            if answer_mode == "executive":
+                budget += len(_shorten(hits[0].chunk.text, 420))
+            records = {str(index): publication_source({**hit.chunk.date_metadata, "path": hit.chunk.path},
+                hit.chunk.document_title, _approved_pdf_observation_summary(hit.chunk.markdown))
+                for index, hit in enumerate(evidence_hits, start=1)
+                if hit.chunk.date_metadata.get("published_candidate_sha256")
+                and hit.chunk.path.startswith("wiki/registry-source-observation-pdf-article-occurrence-")}
+            return approved_publication_answer(records, budget)
 
         if answer_mode == "brief":
             lines = [
@@ -2770,10 +2832,12 @@ class AgenticWikiResponder:
             ]
             for index, hit in enumerate(hits[:5], start=1):
                 corpus = "raw source" if hit.chunk.corpus == "source" else "wiki"
-                lines.append(
-                    f"- [{index}] ({corpus}) {hit.chunk.title}: "
-                    f"{hit.preview(240)}"
-                )
+                preview = hit.preview(240)
+                quote = _approved_monthly_pdf_quote(hit.chunk, index, len(preview))
+                if quote is not None:
+                    lines.extend([f"- {hit.chunk.title}:", quote])
+                else:
+                    lines.append(f"- [{index}] ({corpus}) {hit.chunk.title}: {preview}")
             lines.append("")
             lines.append("Set OPENAI_API_KEY in .env to enable synthesized answers.")
             return "\n".join(lines)
@@ -2816,21 +2880,63 @@ class AgenticWikiResponder:
             return "\n".join(lines)
 
         leading = hits[0]
+        direct = _shorten(leading.chunk.text, 520)
+        evidence_hits = hits[:8]
+        previews = [hit.preview(420) for hit in evidence_hits]
+        budget = len(direct) + sum(map(len, previews))
+        month = approved_pdf_publication_month(leading.chunk.date_metadata, leading.chunk.path)
+        if month:
+            direct = f"Published in {month}. See the cited source for the full approved summary. [1]"
+        exact_title = _strip_markdown(question).casefold() == (leading.chunk.document_title or "").casefold()
+        if (self.kb._approved_dates
+                and leading.chunk.path.startswith("wiki/registry-source-observation-pdf-article-occurrence-")
+                and leading.chunk.date_metadata.get("published_candidate_sha256")
+                and (month or exact_title)):
+            matches = {chunk.date_metadata.get("published_candidate_sha256") for chunk in self.kb.chunks
+                if chunk.path.startswith("wiki/registry-source-observation-pdf-article-occurrence-")
+                and (chunk.document_title or "").casefold() == (leading.chunk.document_title or "").casefold()}
+            if len(matches) == 1:
+                summary = _approved_pdf_observation_summary(leading.chunk.markdown)
+                if summary:
+                    citation = " [1]"
+                    if len(summary) + len(citation) > budget:
+                        if month:
+                            summary = f"Published in {month}. See the cited source for the full approved summary."
+                        else:
+                            citation += " (Approved summary shortened. See the cited source for the full summary.)"
+                            summary = _shorten(summary, budget - len(citation) - 3)
+                    elif month and not exact_title:
+                        date_line = f"\nPublished in {month}. [1]"
+                        if len(summary) + len(citation) + len(date_line) <= budget:
+                            citation += date_line
+                    direct = summary + citation
+                    extra = len(direct) + sum(map(len, previews)) - budget
+                    # Reuse the leading source's repeated preview first, then the least relevant previews.
+                    for position in (0, *range(len(previews) - 1, 0, -1)):
+                        if extra <= 0:
+                            break
+                        preview = previews[position]
+                        limit = len(preview) - extra
+                        previews[position] = _shorten(preview, limit - 3) if limit > 3 else ""
+                        extra -= len(preview) - len(previews[position])
         lines = [
             "I found relevant evidence, but no OpenAI API key is configured, so this is a detailed extractive answer.",
             "",
             "Direct answer:",
-            _shorten(leading.chunk.text, 520),
+            direct,
             "",
             "Detailed evidence:",
         ]
-        for index, hit in enumerate(hits[:8], start=1):
+        for index, (hit, preview) in enumerate(zip(evidence_hits, previews), start=1):
             corpus = "raw source" if hit.chunk.corpus == "source" else "wiki"
+            if approved_pdf_publication_month(hit.chunk.date_metadata, hit.chunk.path):
+                pointer = "See the cited source for the full approved summary."
+                preview = pointer if len(pointer) <= len(preview) else ""
             lines.append(
                 f"- [{index}] ({corpus}) {hit.chunk.path} | {hit.chunk.heading}: "
-                f"{hit.preview(420)}"
+                f"{preview}"
             )
-        source_hits = [hit for hit in hits[:8] if hit.chunk.corpus == "source"]
+        source_hits = [hit for hit in evidence_hits if hit.chunk.corpus == "source"]
         if source_hits:
             lines.extend(
                 [
