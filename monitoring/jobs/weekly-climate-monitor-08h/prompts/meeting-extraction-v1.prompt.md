@@ -12,6 +12,10 @@ never an upcoming event. Registration, consultation, and expert-review deadlines
 `deadline_type` and `deadline_date`; never put a deadline in the event start/end date.
 
 Copy `raw_time_text`, `date_evidence`, and `deadline_evidence` verbatim from the body.
+When using a detached schedule, copy the primary heading as the event name and
+include the whole start-to-end time slot. Use the day on that schedule for the
+start date and any explicit end date. Keep the exact timezone label beside that
+time slot, or use null when the time slot does not give one.
 Copy `status_evidence` verbatim for tentative, postponed, or cancelled status; use
 null for scheduled or retrospective status.
 Do not use publication, fetch, update, or report dates as event dates. Use day, month,

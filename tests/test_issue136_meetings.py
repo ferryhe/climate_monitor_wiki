@@ -111,6 +111,66 @@ def _candidate(**changes):
     return value
 
 
+def test_meeting_extraction_scopes_candidates_to_new_event_sources(tmp_path):
+    from climate_registry.content_enrichment import bind_current_body
+    from climate_registry.information_checks import _writer
+    from climate_registry.publication import migrate_publication, snapshot_entity, stage_snapshot
+
+    names = ("Previous Climate Panel", "Adaptation Finance Panel", "Insurance Resilience Panel")
+    bodies = [f"{name} will take place on June 10, 2027." for name in names]
+    database = _database(tmp_path, [])
+    migrate_publication(database, tmp_path / "backups", apply=True)
+    items = [_stored_item(f"https://climate.example.com/panels/{index}", body, "2026-01-05T00:00:00Z")
+             for index, body in enumerate(bodies)]
+    previous_batch = _stored_batch("previous", "2026-01-05", "2026-01-05T00:00:00Z", items[0])
+    current_batch = _stored_batch("current", "2026-01-05", "2026-01-05T00:00:00Z", items[1])
+    current_batch["items"].append(items[2])
+    store_acquisition_batch(database, previous_batch)
+    store_acquisition_batch(database, current_batch)
+    candidates = {
+        body: _candidate(name=name, event_type="meeting", organizer=None, end_date=None, raw_time_text=None,
+            location=None, online_url=None, deadline_type=None, deadline_date=None, deadline_evidence=None,
+            date_evidence="June 10, 2027", relevance_reason=None)
+        for name, body in zip(names, bodies)
+    }
+    options = dict(prompt_text="exact meeting dates", prompt_version="v1", provider="fixture", model="fixture")
+    previous = process_batch(database, "previous", **options,
+        extractor=lambda request: {"events": [candidates[request["article_body"]]]})
+    assert previous["status"] == "succeeded"
+    with _writer(database) as connection:
+        article_id = connection.execute("SELECT article_id FROM articles WHERE canonical_url=?", (items[0]["url"],)).fetchone()[0]
+        connection.execute("UPDATE articles SET current_content_version_id=NULL WHERE article_id=?", (article_id,))
+        article = snapshot_entity(connection, "article", article_id)
+        bind_current_body(article)
+        body_candidate = stage_snapshot(connection, article)
+
+    def pointers():
+        with sqlite3.connect(database) as connection:
+            return {(kind, identity): (latest, published, visible) for kind, identity, latest, published, visible
+                    in connection.execute("SELECT entity_kind,entity_id,latest_candidate_sha256,published_candidate_sha256,is_visible FROM registry_publication")}
+
+    original = pointers()
+    assert original["article", article_id][0] == body_candidate
+
+    def partial(request):
+        if request["article_body"] == bodies[-1]:
+            raise RuntimeError("fixture extractor failed")
+        return {"events": [candidates[request["article_body"]]]}
+
+    first = process_batch(database, "current", **options, extractor=partial)
+    assert first["status"] == "partial"
+    after_partial = pointers()
+    assert {key: after_partial[key] for key in original} == original
+    assert [kind for kind, _ in after_partial.keys() - original.keys()] == ["meeting"]
+
+    retried = process_batch(database, "current", **options, retry_failed=True,
+        extractor=lambda request: {"events": [candidates[request["article_body"]]]})
+    assert retried["status"] == "succeeded"
+    after_retry = pointers()
+    assert {key: after_retry[key] for key in after_partial} == after_partial
+    assert [kind for kind, _ in after_retry.keys() - after_partial.keys()] == ["meeting"]
+
+
 def _add_unavailable_item(database):
     connection = sqlite3.connect(database)
     connection.execute(
@@ -2565,6 +2625,97 @@ def test_source_timezone_labels_are_preserved_without_guessing(tmp_path, monkeyp
     if label == "ET":
         with pytest.raises(ValueError, match="valid IANA"):
             query_events(database, base_date="2027-01-01", timezone_name=label)
+
+
+
+@pytest.mark.parametrize(("label", "source_label"), (("+03", "+03"), ("GST", "(GST)")))
+def test_event_schedule_binds_separate_date_and_time_to_its_heading(label, source_label):
+    body = (
+        "# Water Resilience Workshop\n\n[Events](https://example.com/events)\n\n"
+        "Share:\n\n- [Share on LinkedIn](https://example.com/share)\n\n"
+        "Published on 10 November 2026\n\nDate\n\n"
+        f"10 December 2026 08:30\n- 09:45 {source_label} | Exhibition Center"
+        " | Other side event 11:00 - 12:00 +02\n\n"
+        "## Water Conference\n\n8 December 2026 | 08:30 - 09:45 +02\n"
+    )
+    event = _candidate(
+        name="Water Resilience Workshop", event_type="meeting", organizer=None,
+        start_date="2026-12-10", end_date=None, raw_time_text="08:30 - 09:45",
+        date_evidence="10 December 2026", timezone=label, location=None, online_url=None,
+        deadline_type=None, deadline_date=None, deadline_evidence=None,
+    )
+    checked = validate_extraction({"events": [event]}, body=body)[0]
+    assert checked["timezone"] == label
+    assert checked["_single_day_supported"] is True
+    with_zone = {**event, "raw_time_text": f"08:30 - 09:45 {source_label}"}
+    assert validate_extraction({"events": [with_zone]}, body=body)[0]["raw_time_text"] == with_zone["raw_time_text"]
+    for unsupported in (
+        {"start_date": "2026-12-08", "date_evidence": "8 December 2026"},
+        {"start_date": "2026-11-10", "date_evidence": "10 November 2026"},
+        {"start_date": "2026-12-11"},
+        {"timezone": "+02"},
+        {"timezone": None},
+        {"raw_time_text": "08:30"},
+        {"raw_time_text": "09:45"},
+        {"raw_time_text": "Exhibition Center"},
+        {"raw_time_text": "11:00 - 12:00"},
+        {"raw_time_text": None},
+    ):
+        with pytest.raises(ValueError):
+            validate_extraction({"events": [{**event, **unsupported}]}, body=body)
+    for replacement in ("", f" {label}\ufffd"):
+        without_zone = body.replace(f" {source_label}", replacement)
+        with pytest.raises(ValueError, match="end of the bound event time slot"):
+            validate_extraction({"events": [event]}, body=without_zone)
+        unzoned = {**event, "timezone": None}
+        assert validate_extraction({"events": [unzoned]}, body=without_zone)[0]["timezone"] is None
+    for card in ("# Parent Conference\n\n## Related events\n\n### Water Resilience Workshop",
+                 "# Parent Conference\n\n# Water Resilience Workshop"):
+        under_secondary = body.replace("# Water Resilience Workshop", card, 1)
+        with pytest.raises(ValueError, match="primary H1"):
+            validate_extraction({"events": [event]}, body=under_secondary)
+
+
+@pytest.mark.parametrize("date_label", ("", "Date: "))
+def test_secondary_event_schedule_cannot_reenter_legacy_path_with_a_longer_quote(date_label):
+    date_evidence = f"{date_label}10 December 2026 08:30 - 09:45"
+    body = (
+        "# Main Conference\n\n## Related events\n\n### Water Resilience Workshop session\n\n"
+        f"{date_evidence}\n"
+    )
+    event = _candidate(
+        name="Water Resilience Workshop", event_type="meeting", organizer=None,
+        start_date="2026-12-10", end_date=None, raw_time_text="08:30 - 09:45",
+        date_evidence=date_evidence, location=None, online_url=None,
+        deadline_type=None, deadline_date=None, deadline_evidence=None,
+    )
+    with pytest.raises(ValueError, match="primary H1"):
+        validate_extraction({"events": [event]}, body=body)
+
+
+@pytest.mark.parametrize("date_literal", ("10 December 2026", "December 10, 2026", "10 Dec 2026", "Dec 10, 2026"))
+def test_event_schedule_uses_the_calendar_day_instead_of_clock_numbers(date_literal):
+    evidence = f"{date_literal} | 8:30 - 9:45"
+    body = f"# Water Resilience Workshop\n\n{evidence}\n"
+    event = _candidate(
+        name="Water Resilience Workshop", event_type="meeting", organizer=None,
+        start_date="2026-12-10", end_date=None, raw_time_text="8:30 - 9:45",
+        date_evidence=evidence, location=None, online_url=None,
+        deadline_type=None, deadline_date=None, deadline_evidence=None,
+    )
+    checked = validate_extraction({"events": [event]}, body=body)[0]
+    assert checked["_single_day_supported"] is True
+    assert checked["timezone"] is None
+    same_day = {**event, "end_date": "2026-12-10"}
+    assert validate_extraction({"events": [same_day]}, body=body)[0]["end_date"] == "2026-12-10"
+    for unsupported in (
+        {"start_date": "2026-12-08"},
+        {"start_date": "2026-12-08", "end_date": "2026-12-09"},
+        {"end_date": "2026-12-30"},
+        {"start_date": "2026-12", "date_precision": "month"},
+    ):
+        with pytest.raises(ValueError, match="match the single day"):
+            validate_extraction({"events": [{**event, **unsupported}]}, body=body)
 
 
 def test_source_timezone_label_requires_verbatim_body_evidence():

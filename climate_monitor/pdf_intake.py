@@ -26,6 +26,11 @@ from climate_registry.audit import _stable_id
 MAX_PDF_BYTES = 50_000_000
 MAX_PDF_PAGES = 500
 TYPE_SAFE_BATCH_SIZE = 20
+PDF_INTAKE_V1 = "climate-pdf-intake.v1"
+PDF_INTAKE_V2 = "climate-pdf-intake.v2"
+PDF_INTAKE_V3 = "climate-pdf-intake.v3"
+PDF_COVERAGE_V1 = "climate-pdf-source-coverage.v1"
+PDF_COVERAGE_V2 = "climate-pdf-source-coverage.v2"
 _MONTH = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 _MONTHS = {name.casefold(): number for number, name in enumerate((
     "January", "February", "March", "April", "May", "June", "July", "August",
@@ -776,18 +781,164 @@ def _calendar_geometry_items(document: dict[str, Any], rows: tuple[dict[str, Any
     return items
 
 
+def _calendar_fragment(page, words, columns, top, bottom):
+    raw_cells = []
+    for left, right in columns:
+        lines = {}
+        for word in words:
+            if (left < (word["x0"] + word["x1"]) / 2 < right
+                    and top < (word["top"] + word["bottom"]) / 2 < bottom):
+                lines.setdefault(round(word["top"] / 2) * 2, []).append(word)
+        raw_cells.append("\n".join(" ".join(word["text"] for word in sorted(line, key=lambda word: word["x0"]))
+            for _, line in sorted(lines.items())))
+    if not any(raw_cells):
+        return None
+    left, right = columns[0][0], columns[-1][1]
+    height = page["page_rect"][3]
+    offsets = [fragment[key] for fragment in page["_text_fragments"]
+        if left - 1 <= fragment["x"] <= right + 1 and top <= height - fragment["y"] <= bottom
+        for key in ("source_char_start", "source_char_end") if key in fragment]
+    if not offsets:
+        raise ValueError(f"cannot bind calendar cells to PDF text on page {page['page']}")
+    start, end = min(offsets), max(offsets)
+    links = [link for link in page["native_links"] if len(link["rect"]) == 4
+        and left <= (link["rect"][0] + link["rect"][2]) / 2 <= right
+        and top < height - (link["rect"][1] + link["rect"][3]) / 2 < bottom]
+    raw_text = page["text"][start:end]
+    return {"page": page["page"], "page_sha256": page["content_sha256"],
+        "bbox": [left, top, right, bottom], "char_start": start, "char_end": end,
+        "raw_text": raw_text, "text_sha256": _sha256(raw_text), "raw_cells": raw_cells,
+        "native_links": links}
+
+
+def _continued_calendar_items(document, raw_pdf):
+    """Read the IAA Key Dates layout across page breaks, retaining the original observations."""
+    import pdfplumber
+
+    starts = [page["page"] for page in _calendar_pages(document["pages"])
+        if re.search(r"(?mi)^\s*Key Dates\s*$", page["text"])]
+    if len(starts) != 1:
+        raise ValueError("calendar continuation requires one Key Dates heading")
+    first = starts[0]
+    rows, reference = [], None
+    open_tail = False
+    with pdfplumber.open(BytesIO(raw_pdf)) as pdf:
+        for page, layout in zip(document["pages"][first - 1:], pdf.pages[first - 1:]):
+            separators = {}
+            for rect in layout.rects:
+                if rect["height"] <= 2 and rect["width"] >= 35:
+                    separators.setdefault(round(rect["top"], 1), []).append((rect["x0"], rect["x1"]))
+            rules = {y: sorted(edges) for y, edges in sorted(separators.items()) if len(edges) == 4}
+            height = page["page_rect"][3]
+            words = layout.extract_words(x_tolerance=2, y_tolerance=2)
+            if reference is None:
+                anchors = [word for word in words if word["text"] == "DATE(S)"]
+                header = sorted((word for word in words if len(anchors) == 1
+                    and abs(word["top"] - anchors[0]["top"]) <= 2), key=lambda word: word["x0"])
+                if [word["text"] for word in header] != ["DATE(S)", "EVENT", "HOST", "RELEVANCE"]:
+                    raise ValueError("Key Dates heading has no four-column header")
+                start = next((y for y in rules if max(word["bottom"] for word in header) < y), None)
+                if start is None:
+                    raise ValueError("Key Dates heading has no four-column separator")
+                reference = rules[start]
+                if any(not left < (word["x0"] + word["x1"]) / 2 < right
+                    for word, (left, right) in zip(header, reference)):
+                    raise ValueError("Key Dates header does not match its column separators")
+            else:
+                banner = words[:4]
+                banner_bottom = (banner[0]["bottom"] if [word["text"] for word in banner]
+                    == ["INTERNAL", "—", "IAA", "CLIMATE"] else 0)
+                start = max((height - f["y"] for f in page["_text_fragments"]
+                    if f["text"].startswith("INTERNAL — IAA CLIMATE")), default=banner_bottom)
+            end = min((height - f["y"] - f["font_size"] for f in page["_text_fragments"]
+                if f["text"].startswith("IAA CSC Climate Risk Intelligence Report")), default=height)
+            levels = [y for y, edges in rules.items() if start < y < end and all(
+                abs(a - b) <= 1 for actual, expected in zip(edges, reference) for a, b in zip(actual, expected))]
+            if not levels and page["page"] != first:
+                if open_tail:
+                    raise ValueError("Key Dates continuation ended without a closing separator")
+                break
+            for top, bottom in zip([start, *levels], [*levels, end]):
+                fragment = _calendar_fragment(page, words, reference, top, bottom)
+                if fragment is None:
+                    open_tail = False
+                    continue
+                date_cell, title, _, _ = fragment["raw_cells"]
+                date_line = date_cell.split("\n", 1)[0]
+                if title and (_is_calendar_date_line(date_line) or re.search(r"\b20\d{2}\b", _compact(date_cell))):
+                    rows.append([fragment])
+                elif top == start and page["page"] != first and open_tail:
+                    rows[-1].append(fragment)
+                else:
+                    raise ValueError(f"unbound Key Dates calendar fragment on page {page['page']}")
+                open_tail = bottom == end
+    if not rows or open_tail:
+        raise ValueError("Key Dates calendar has no closed four-column table")
+
+    items = []
+    original = {item["occurrence_id"]: item for item in document["calendar_items"]}
+    document_sha = document["source"]["sha256"]
+    for fragments in rows:
+        cells = ["\n".join(value for value in parts if value) for parts in zip(*(part["raw_cells"] for part in fragments))]
+        date_lines = cells[0].splitlines()
+        if len(date_lines) < 2 or not _is_calendar_kind_line(date_lines[-1]):
+            raise ValueError(f"Key Dates calendar row has no kind on page {fragments[0]['page']}")
+        raw_kind = date_lines[-1]
+        kind = "".join(raw_kind.split()).lower()
+        raw_date = _compact(" ".join(date_lines[:-1]))
+        title = _calendar_event_title(cells[1], _compact(cells[1]))
+        first_fragment = fragments[0]
+        page_number = first_fragment["page"]
+        previous = [item for item in original.values() if item["page"] == page_number
+            and (item["raw_date"], item["kind"], item["name"]) == (raw_date, kind, title)]
+        if len(previous) == 1:
+            items.append(original.pop(previous[0]["occurrence_id"]))
+            continue
+        if previous:
+            raise ValueError("Key Dates calendar rows do not uniquely match legacy observations")
+        source_links = [link for part in fragments for link in part["native_links"]]
+        source_urls = list(dict.fromkeys(link["url"] for link in source_links
+            if link["url"].startswith(("https://", "http://"))
+            and reference[1][0] - 1 <= link["rect"][0] < reference[1][1]))
+        raw_text = "\n".join(value for value in cells if value)
+        summary = "\n".join(value for value in cells[1:] if value)
+        row_hash = _coverage_id("", [document_sha, page_number, first_fragment["bbox"], raw_text])
+        date_text = re.sub(r"\s*\([^()]*\)$", "", raw_date)
+        date_text = re.sub(r"^(?:early(?:-mid)?|mid|late)[ -](?=[A-Za-z])", "", date_text, flags=re.I)
+        date_text = re.sub(r'^"?end of (20\d{2})"?$', r"\1", date_text, flags=re.I)
+        items.append({"event_id": f"event-{row_hash[:24]}", "occurrence_id": f"pdf-event-occurrence-{row_hash[:24]}",
+            "name": title, "kind": kind, "raw_kind": raw_kind, "raw_date": raw_date,
+            **_parse_calendar_date(date_text), "date_evidence": raw_date, "summary": summary,
+            "summary_basis": "verbatim_pdf_row", "summary_sha256": _sha256(summary),
+            "raw_text": raw_text, "page": page_number, "source_urls": source_urls,
+            "location": _explicit_calendar_location(cells[1], multiline=True),
+            "online_url": _explicit_calendar_online_url(cells[1], multiline=True),
+            "publisher": _compact(cells[2]), "relevance": _compact(cells[3]), "source_links": source_links,
+            "source_document_sha256": document_sha, "content_sha256": _sha256(raw_text),
+            "page_sha256": first_fragment["page_sha256"], "calendar_fragments": fragments,
+            "source_region": {key: first_fragment[key] for key in ("char_start", "char_end", "bbox")}})
+    if original:
+        raise ValueError("Key Dates calendar continuation could not preserve all legacy observations")
+    return items
+
+
 def recover_calendar_fields(raw_pdf: bytes, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Recover cells for existing and new imports, preserving stored observations."""
-    pages = tuple(sorted({item["page"] for item in items if item.get("raw_text")}))
-    if not pages:
+    if not any(item.get("raw_text") for item in items):
         return items
     digest = _sha256(raw_pdf)
     if any(item["source_document_sha256"] != digest for item in items):
         raise ValueError("calendar PDF bytes do not match the source document")
+    pages = tuple(sorted({item["page"] for item in items if item.get("raw_text") and not item.get("calendar_fragments")}))
+    if not pages:
+        return items
     normalize = lambda value: re.sub(r"[^\w]", "", value.casefold())
     rows = _calendar_table_rows(raw_pdf, pages)
     result = []
     for item in items:
+        if item.get("calendar_fragments"):
+            result.append(item)
+            continue
         text = normalize(item.get("raw_text") or "")
         matches = [row for row in rows if row["page"] == item["page"]
             and row["kind"] == item["kind"] and normalize(row["raw_date"]) == normalize(item["raw_date"])
@@ -886,7 +1037,7 @@ def _explicit_calendar_online_url(value: str, *, multiline: bool = False) -> str
     return None
 
 
-def _read_pdf(path: Path, *, raw_pdf: bytes | None = None) -> dict[str, Any]:
+def _read_pdf(path: Path, *, raw_pdf: bytes | None = None, calendar_continuations: bool = False) -> dict[str, Any]:
     if raw_pdf is None and (path.suffix.casefold() != ".pdf" or not path.is_file()):
         raise ValueError(f"input is not a PDF file: {path}")
     raw = path.read_bytes() if raw_pdf is None else raw_pdf
@@ -974,6 +1125,8 @@ def _read_pdf(path: Path, *, raw_pdf: bytes | None = None) -> dict[str, Any]:
             key=lambda item: (item["page"], item.get("source_region", {}).get("char_start", 0)))
     else:
         document["calendar_items"] = recover_calendar_fields(raw, line_items)
+    if calendar_continuations:
+        document["calendar_items"] = _continued_calendar_items(document, raw)
     return document
 
 
@@ -1023,7 +1176,8 @@ def _article_records(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
         occurrence_ordinals: dict[tuple[str, int], int] = {}
         calendar_links = {
             (event["page"], canonical_url(link["url"]), tuple(link.get("rect", [])))
-            for event in document["calendar_items"] for link in event.get("source_links", [])
+            for event in document["calendar_items"] if "calendar_fragments" not in event
+            for link in event.get("source_links", [])
         }
         anchor_ordinals: dict[tuple[int, str], int] = {}
         for page in document["pages"]:
@@ -1172,7 +1326,8 @@ def _coverage_id(prefix: str, value: Any) -> str:
     return prefix + _sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
 
-def build_source_coverage(documents: list[dict[str, Any]], articles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def build_source_coverage(documents: list[dict[str, Any]], articles: list[dict[str, Any]], *,
+    calendar_continuations: bool = False) -> list[dict[str, Any]]:
     """Partition every page's exact text; uncertain semantics stay visible for review.
 
     Text offsets and the actual page rectangle are source regions, not invented
@@ -1181,6 +1336,8 @@ def build_source_coverage(documents: list[dict[str, Any]], articles: list[dict[s
     result = []
     for document in documents:
         sha = document["source"]["sha256"]
+        calendar_items = document.get("calendar_items", [])
+        legacy_calendar = [event for event in calendar_items if "calendar_fragments" not in event]
         bindings, entries, linked_title_offsets = [], [], {}
         unlocalized_native_links, localization_gaps = [], {}
         for page in document["pages"]:
@@ -1216,7 +1373,7 @@ def build_source_coverage(documents: list[dict[str, Any]], articles: list[dict[s
                         if right_edges and max(right_edges) <= rect[2] + 2:
                             title_offsets.add(len("".join(lines[:line])))
             linked_title_offsets[page["page"]] = title_offsets
-            for event in document.get("calendar_items", []):
+            for event in legacy_calendar:
                 if event["page"] == page["page"]:
                     start = event.get("source_region", {}).get("char_start")
                     if start is not None:
@@ -1257,7 +1414,7 @@ def build_source_coverage(documents: list[dict[str, Any]], articles: list[dict[s
                     if occurrence["source_document_sha256"] == sha and occurrence["page"] == page["page"]
                     and any(link["url"] == occurrence["raw_url"] and link["rect"] in occurrence.get("link_rects", [])
                         for link in native_links)]
-                observations += [event["occurrence_id"] for event in document.get("calendar_items", [])
+                observations += [event["occurrence_id"] for event in legacy_calendar
                     if event["page"] == page["page"] and (
                         event.get("name") and _compact(event["name"]) in _compact(raw_text)
                         or event.get("raw_date") and _compact(event["raw_date"]) in _compact(raw_text))]
@@ -1269,7 +1426,7 @@ def build_source_coverage(documents: list[dict[str, Any]], articles: list[dict[s
                     "identity_status": "pending_g4", "revisions": []})
         observation_bindings = {}
         occurrences = [item for article in articles for item in article["occurrences"]
-            if item["source_document_sha256"] == sha] + document.get("calendar_items", [])
+            if item["source_document_sha256"] == sha] + legacy_calendar
         for occurrence in occurrences:
             page = document["pages"][occurrence["page"] - 1]
             on_page = [item for item in bindings if item["page"] == occurrence["page"]]
@@ -1310,7 +1467,23 @@ def build_source_coverage(documents: list[dict[str, Any]], articles: list[dict[s
             required = [item["binding_id"] for item in on_page
                 if item["char_start"] < end and item["char_end"] > start or item in native]
             observation_bindings[occurrence["occurrence_id"]] = required
-        result.append({"schema_version": "climate-pdf-source-coverage.v1", "source_document_sha256": sha,
+        for occurrence in calendar_items:
+            if "calendar_fragments" not in occurrence:
+                continue
+            identity = occurrence["occurrence_id"]
+            required = []
+            for fragment in occurrence["calendar_fragments"]:
+                page = document["pages"][fragment["page"] - 1]
+                evidence = dict(fragment, source_document_sha256=sha, page_rect=page["page_rect"])
+                binding_id = _coverage_id("pdf-binding-", evidence)
+                bindings.append(dict(evidence, binding_id=binding_id))
+                required.append(binding_id)
+            observation_bindings[identity] = required
+            entries.append({"entry_id": _coverage_id("pdf-entry-", required), "binding_ids": required,
+                "observation_ids": [identity], "disposition": "pending", "reason": "Semantic coverage requires review",
+                "canonical_identity": None, "content_version_id": None, "identity_status": "pending_g4", "revisions": []})
+        result.append({"schema_version": PDF_COVERAGE_V2 if calendar_continuations else PDF_COVERAGE_V1,
+            "source_document_sha256": sha,
             "bindings": bindings, "entries": entries, "observation_bindings": observation_bindings,
             "localization_gaps": localization_gaps, "unlocalized_native_links": unlocalized_native_links})
     return result
@@ -1415,9 +1588,11 @@ def source_coverage_status(coverage: list[dict[str, Any]]) -> dict[str, Any]:
         "canonical_identity_status": "pending_g4", "registry_complete": False, "display_complete": False}
 
 
-def import_pdf_reports(inputs: Iterable[str | Path]) -> dict[str, Any]:
+def import_pdf_reports(inputs: Iterable[str | Path], *, calendar_continuations: bool = False,
+    edition6_action_source: Path | None = None) -> dict[str, Any]:
     """Build a normalized bundle while preserving each PDF's text and provenance."""
-    documents = [_read_pdf(path) for path in _input_pdfs(inputs)]
+    calendar_continuations = calendar_continuations or edition6_action_source is not None
+    documents = [_read_pdf(path, calendar_continuations=calendar_continuations) for path in _input_pdfs(inputs)]
     documents_by_sha: dict[str, dict[str, Any]] = {}
     for document in documents:
         source = document["source"]
@@ -1429,20 +1604,21 @@ def import_pdf_reports(inputs: Iterable[str | Path]) -> dict[str, Any]:
             )
     documents = list(documents_by_sha.values())
     articles = _article_records(documents)
-    source_coverage = build_source_coverage(documents, articles)
+    source_coverage = build_source_coverage(documents, articles, calendar_continuations=calendar_continuations)
     for document in documents:
         for page in document["pages"]:
             page.pop("_text_fragments", None)
-    typesafe = _typesafe_classify(articles)
+    typesafe = ({"status": "not_run", "classified": 0, "failed_batches": 0} if calendar_continuations
+        else _typesafe_classify(articles))
     calendar_items = [item for document in documents for item in document["calendar_items"]]
     calendar_inputs = [{"canonical_url": next(iter(item["source_urls"]), ""),
                         "title": item.get("name"), "occurrences": [{"summary": item["raw_text"]}]}
                        for item in calendar_items]
-    calendar_typesafe = _typesafe_classify(calendar_inputs)
+    calendar_typesafe = dict(typesafe) if calendar_continuations else _typesafe_classify(calendar_inputs)
     for item, classified in zip(calendar_items, calendar_inputs):
         item["type_safe_classification"] = classified.get("type_safe_classification")
-    return {
-        "schema_version": "climate-pdf-intake.v1",
+    bundle = {
+        "schema_version": PDF_INTAKE_V2 if calendar_continuations else PDF_INTAKE_V1,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "typesafe": typesafe,
         "calendar_typesafe": calendar_typesafe,
@@ -1451,6 +1627,14 @@ def import_pdf_reports(inputs: Iterable[str | Path]) -> dict[str, Any]:
         "calendar_items": calendar_items,
         "source_coverage": source_coverage,
     }
+    if edition6_action_source is not None:
+        from .edition6_calendar_actions import recover_calendar_actions
+
+        official_pdf = edition6_action_source.read_bytes()
+        bundle.update(schema_version=PDF_INTAKE_V3,
+            calendar_action_pdf_base64=base64.b64encode(official_pdf).decode("ascii"),
+            calendar_action_items=recover_calendar_actions(calendar_items, official_pdf))
+    return bundle
 
 
 def _paths_alias(left: Path, right: Path) -> bool:
@@ -1478,6 +1662,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, help="Export the complete verifiable JSON bundle without requiring --apply")
     parser.add_argument("--coverage-decisions", type=Path, help="JSON list of source-bound coverage judgments")
     parser.add_argument("--coverage-history", type=Path, help="Previous exported bundle for append-only review continuation")
+    parser.add_argument("--calendar-continuations", action="store_true",
+        help="Recover additional Key Dates rows across IAA report pages with replayable fragment evidence")
+    parser.add_argument("--edition6-action-source", type=Path,
+        help="Add two separately reviewable Edition 6 actions from the exact archived UNFCCC decision PDF")
     parser.add_argument("--registry-db", type=Path, help="Existing Registry SQLite database")
     parser.add_argument("--backup-dir", type=Path, help="Directory for the pre-import Registry backup")
     parser.add_argument("--apply", action="store_true", help="Persist the bundle to the Registry after creating a backup")
@@ -1488,8 +1676,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--registry-db and --backup-dir require --apply")
     try:
         input_paths = _input_pdfs(args.input)
-        _validate_output_path(args.output, input_paths + [path for path in (args.coverage_history, args.coverage_decisions) if path], args.registry_db)
-        bundle = import_pdf_reports(input_paths)
+        evidence_paths = (args.coverage_history, args.coverage_decisions, args.edition6_action_source)
+        _validate_output_path(args.output, input_paths + [path for path in evidence_paths if path], args.registry_db)
+        bundle = import_pdf_reports(input_paths, calendar_continuations=args.calendar_continuations,
+            edition6_action_source=args.edition6_action_source)
         if args.coverage_history:
             history = json.loads(args.coverage_history.read_text(encoding="utf-8"))
             bundle["source_coverage"] = history["source_coverage"]
@@ -1513,6 +1703,7 @@ def main(argv: list[str] | None = None) -> int:
         "documents": len(bundle["documents"]),
         "articles": len(bundle["articles"]),
         "calendar_items": len(bundle["calendar_items"]),
+        **({"calendar_action_items": len(bundle["calendar_action_items"])} if args.edition6_action_source else {}),
         "typesafe": bundle["typesafe"],
         "registry": registry_result,
         "source_coverage": source_coverage_status(bundle["source_coverage"]),

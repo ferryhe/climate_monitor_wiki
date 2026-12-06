@@ -49,7 +49,7 @@ def _observation(target):
         if not pages:
             continue
         page = pages[0]
-        content = target["pages"][page]
+        content = acceptance._retrieval_page(page, target["pages"][page])
         docid = "corpus/" + page
         documents[docid] = {"page": page, "markdown": content}
         retrieval = row["retrieval_facts"]
@@ -60,18 +60,25 @@ def _observation(target):
             excerpt = content
         answer = " ".join(value["text"] for value in row["query_requirements"]) or excerpt
         if retrieval.get("event_id"):
-            excerpt = content
+            from climate_registry.meeting_sections import meeting_wiki_sections
+            excerpt = next((body for _heading, body, binding in meeting_wiki_sections(content)
+                if binding.get("published_candidate_sha256") == row["serving_candidate_sha256"]
+                and (binding.get("entity_kind"), binding.get("entity_id")) == tuple(row["serving_entity"])), excerpt)
             answer = (retrieval.get("name") or "") + ". " + (retrieval.get("summary") or "") + "\n" + "\n".join(
                 ("Deadline" if field == "deadline_date" else field.replace("_", " ").capitalize()) + ": " + str(retrieval[field]) for field in (
                     "start_date", "end_date", "deadline_date", "date_precision", "deadline_type") if retrieval.get(field))
+        citation_number = {}
+        if row["entity_kind"] == "pdf_article":
+            answer += " [1]"
+            citation_number["index"] = 1
         hit = {"entity_kind": row["serving_entity"][0], "entity_id": row["serving_entity"][1],
             "document_id": docid, "candidate_sha256": row["serving_candidate_sha256"], "excerpt": excerpt,
             "date": retrieval.get("content_date") or "", "date_kind": retrieval.get("content_date_basis"),
             "date_metadata": {key: deepcopy(retrieval.get(key)) for key in acceptance.RETRIEVAL_DATE_FIELDS}}
         queries.append({"query": "current content and what changed for " + row["entity_id"],
             "target": {key: row[key] for key in ("entity_kind", "entity_id")}, "hits": [hit], "answer": answer,
-            "citations": [{"document_id": docid, "candidate_sha256": hit["candidate_sha256"], "excerpt": excerpt,
-                **{key: deepcopy(hit[key]) for key in ("date", "date_kind", "date_metadata")}}]})
+            "citations": [{**citation_number, "document_id": docid, "candidate_sha256": hit["candidate_sha256"], "excerpt": excerpt,
+                **{key: deepcopy(hit[key]) for key in ("entity_kind", "entity_id", "date", "date_kind", "date_metadata")}}]})
     return {"activation": {"state": "active", "generation_id": "observed-generation",
             "registry_revision": target["registry_revision"], "mappings": mappings},
         "records": records, "pages": target["pages"], "documents": documents, "queries": queries,
@@ -116,6 +123,108 @@ def test_frozen_registry_and_each_surface_have_separate_results(tmp_path, monkey
     encoded = json.dumps(report)
     assert "SECRET" not in encoded and "secret" not in encoded and "Flood losses" not in encoded
     assert report["surfaces"]["display_api"]["observed"]["endpoint"] == "https://example.org/api/registry/articles/good"
+
+
+def test_context_article_uses_the_frozen_current_summary_and_candidate(tmp_path, monkeypatch):
+    from climate_registry.wiki import wiki_content_date_metadata
+
+    database, old, current = _approved_update(tmp_path, monkeypatch)
+    inventory = acceptance.freeze_target(database)
+    record = _entry(inventory)["retrieval_facts"]
+    frozen = acceptance.freeze_target(database, [{"entity_kind": "article", "entity_id": "unchecked",
+        "disposition": "held", "baseline_candidate_sha256": None}])
+    page = "article-good.md"
+    document_id = "wiki/" + page
+    markdown = acceptance._retrieval_page(page, inventory["pages"][page])
+    summary = record["summary"]
+    citation = {**wiki_content_date_metadata(record), "path": document_id, "document_id": document_id, "heading": "wiki", "index": 2,
+        "excerpt": summary, "candidate_sha256": current}
+    documents = {document_id: {"page": page, "markdown": markdown}}
+
+    _, context = acceptance._chat_publication_sources({"citations": [citation]}, documents, frozen, {}, "")
+    assert context["2"].summary == summary and context["2"].identity[1] == current
+    assert context["2"].date is None
+    assert context["2"].change_note == record["content_update"]["change_note"]
+
+    forged_note = {**citation, "change_note": "The approved change was reversed."}
+    _, context = acceptance._chat_publication_sources({"citations": [forged_note]}, documents, frozen, {}, "")
+    assert "2" not in context
+
+    older_proof = deepcopy(frozen)
+    older_proof["article_context"][0].pop("change_note_sha256")
+    older_citation = {key: value for key, value in citation.items() if key != "change_note"}
+    _, context = acceptance._chat_publication_sources(
+        {"citations": [older_citation]}, documents, older_proof, {}, "")
+    assert context["2"].summary == summary and not context["2"].change_note
+
+    stale = {**citation, "candidate_sha256": old, "published_candidate_sha256": old}
+    _, context = acceptance._chat_publication_sources({"citations": [stale]}, documents, frozen, {}, "")
+    assert "2" not in context
+    for wrong_date in ({"content_date": "2026-10-20"}, {"publication_date": record["publication_date"],
+            "publication_date_evidence": record["publication_date_evidence"]}):
+        _, context = acceptance._chat_publication_sources(
+            {"citations": [{**citation, **wrong_date}]}, documents, frozen, {}, "")
+        assert "2" not in context
+
+    false = "Flood losses rose to 30 billion."
+    documents[document_id]["markdown"] = markdown.replace(summary, false)
+    _, context = acceptance._chat_publication_sources(
+        {"citations": [{**citation, "excerpt": false}]}, documents, frozen, {}, "")
+    assert "2" not in context
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("On what date did the publisher revise When Reserves Fail?", True),
+    ("What was the date When Reserves Fail was last revised?", True),
+    ("《When Reserves Fail》最近一次更新是几月几日？", True),
+    ("《When Reserves Fail》的发布日期是什么？", True),
+    ("What did When Reserves Fail find, and when was it revised?", True),
+    ("What did When Reserves Fail find when it examined local reserves?", False),
+    ("When it examined reserves, what did When Reserves Fail find?", False),
+    ("What time series methodology is discussed in When Reserves Fail?", False),
+    ("When Reserves Fail", False),
+])
+def test_article_date_question_follows_the_main_interrogative(question, expected):
+    from agentic_wiki.article_citations import requests_article_dates
+
+    assert requests_article_dates(question, "When Reserves Fail") is expected
+
+
+def test_single_article_date_question_requires_approved_date_and_change_note(tmp_path, monkeypatch):
+    from agentic_wiki.article_citations import approved_publication_answer, publication_source
+    from climate_registry.wiki import wiki_content_date_metadata
+
+    database, _, _ = _approved_update(tmp_path, monkeypatch)
+    target = acceptance.freeze_target(database)
+    record = _entry(target)["retrieval_facts"]
+    observed = _observation(target)
+    query, = observed["queries"]
+    query["query"] = "When was the report last updated?"
+    citation, = query["citations"]
+    citation.update(index=1, heading="wiki", date_metadata=wiki_content_date_metadata(record))
+    answer = approved_publication_answer({"1": publication_source(citation, summary=record["summary"])},
+        1200, change_note_numbers={"1"}, date_question_numbers={"1"})
+    assert "Last updated on 2026-10-16. [1]" in answer
+    assert "Unverified in this source: publication date, revision date. [1]" in answer
+    assert "Change note: " + record["content_update"]["change_note"] + " [1]" in answer
+    assert "Published in 2026-10-16. [1]" not in answer
+    query["answer"] = answer
+    result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="approved"))
+    assert result["status"] == "fixture_match", result
+    query["query"] = "What was the date the report was last revised?"
+    query["answer"] = f"Last updated on 2026-10-15. [1]\n\n{record['summary']} [1]"
+    result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="unverified-update"))
+    assert any(gap["code"] == "chat_publication_date_subject_unverified" for gap in result["gaps"]), result
+
+    for name, changed_answer in {
+        "missing_date": answer.replace("Last updated on 2026-10-16. [1]\n\n", ""),
+        "wrong_date": answer.replace("2026-10-16", "2026-10-15"),
+        "wrong_role": answer.replace("Last updated", "Last revised"),
+        "missing_note": "\n\n".join(block for block in answer.split("\n\n") if not block.startswith("Change note:")),
+    }.items():
+        query["answer"] = changed_answer
+        result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name=name))
+        assert result["status"] != "fixture_match", (name, result)
 
 
 @pytest.mark.parametrize("surface", acceptance.SURFACES)
@@ -377,10 +486,1201 @@ def test_observed_sort_order_must_follow_g1_current_content_date(tmp_path, surfa
     target["entities"].append(extra)
     target["article_order"] = [["article", "good"], ["article", "other"]]
     target["public_article_order"] = deepcopy(target["article_order"])
+    target["display_article_order"] = target["article_order"]
+    target["public_display_article_order"] = target["public_article_order"]
     observed = _observation(target)
     observed["article_order"] = list(reversed(target["article_order"]))
     result = acceptance.check_surface(target, surface, _capture(tmp_path, observed))
     assert result["status"] == "fail" and "article_sort_order_differs" in {gap["code"] for gap in result["gaps"]}
+
+
+def test_display_order_excludes_two_pdf_activities_and_requires_every_article(tmp_path):
+    from climate_registry.list_projection import RegistryListProjection
+    from climate_registry.owner_checks import plan_owner_check
+    from test_owner_activity_dates import _human_activity
+    from test_verified_publication import _approve_all, _reader
+    from verified_fixtures import seed_verified_articles
+
+    database = _seed(tmp_path, source="linked")
+    with sqlite3.connect(database) as db:
+        template = list(db.execute("SELECT * FROM pdf_intake_article_occurrences WHERE occurrence_id='occurrence'").fetchone())
+        for identity in ("own-pdf", "activity-a", "activity-b"):
+            url = "https://example.org/" + identity
+            db.execute("INSERT INTO pdf_intake_articles(article_id,canonical_url,title,imported_at) VALUES(?,?,?,?)",
+                (identity, url, identity, "2026-08-01T00:00:00Z"))
+            row = template.copy()
+            row[0], row[1], row[4] = identity, identity, url
+            db.execute("INSERT INTO pdf_intake_article_occurrences VALUES(?,?,?,?,?,?,?,?,?,?)", row)
+        seed_verified_articles(db, occurrence_ids={"own-pdf", "activity-a", "activity-b"})
+    _approve_all(database)
+    for identity, day in (("activity-a", "2026-11-04"), ("activity-b", "2026-11-06")):
+        manifest = _human_activity(database, "pdf", start=day)
+        planned = plan_owner_check(database, "pdf_article", identity,
+            activity_dates_only=True, human_date_override=True)
+        manifest["plan"] = planned["plan"]
+        manifest["observations"][0]["target"] = planned["plan"]["targets"][0]
+        assert _ingest(database, tmp_path, manifest)["status"] == "approved"
+
+    target = acceptance.freeze_target(database)
+    reader = _reader(database, tmp_path)
+    with reader.public_snapshot(direct=True):
+        projection = RegistryListProjection(reader)
+        try:
+            pages = [projection.articles(page=page, page_size=1, include_pdf=True) for page in (1, 2)]
+            records = [{"entity_kind": "pdf_article" if item["source_kind"] == "pdf" else "article",
+                "entity_id": item["article_id"], "payload": item} for page in pages for item in page["items"]]
+        finally:
+            projection.close()
+        assert all(reader.pdf_article(identity)["is_activity"] for identity in ("activity-a", "activity-b"))
+        assert {item["article_id"] for item in reader.meetings_all(base_date="2026-09-01")
+            if item["name"] == "Climate risk conference"} == {"activity-a", "activity-b"}
+    assert all(page["pagination"]["total"] == 2 for page in pages)
+    order = [[row["entity_kind"], row["entity_id"]] for row in records]
+    assert target["public_display_article_order"] == order
+    assert {tuple(key) for key in order} == {("article", "good"), ("pdf_article", "own-pdf")}
+    observed = {"article_order": order, "records": records, "record_totals": {"article": 1, "pdf_article": 1}}
+    assert not acceptance._article_sort_gaps(target, observed, "display_api")
+    observed.update(article_order=order[:1], records=records[:1])
+    assert acceptance._article_sort_gaps(target, observed, "display_api") == [{"code": "article_sort_inventory_incomplete"}]
+
+
+@pytest.mark.parametrize(("summary", "subject", "topic", "proved"), [
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it covered all provinces.",
+        "dataset", "", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026 "
+        "— unconfirmed whether the authors consulted regional authorities.", "earlier report", "on coastal exposure", True),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether all provinces were covered.",
+        "dataset", "", True),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it covered all provinces "
+        "during the first year.", "dataset", "", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026 — unconfirmed whether the authors "
+        "consulted regional authorities before publication.", "earlier report", "on coastal exposure", True),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it covered all provinces "
+        "in the first two years.", "dataset", "", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026 — unconfirmed whether the authors "
+        "consulted regional authorities before the report was published.", "earlier report", "on coastal exposure", True),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it covered all provinces "
+        "in the first two years and reached small insurers.", "dataset", "", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026 — unconfirmed whether the authors "
+        "consulted regional authorities before the report was published and sought comments from insurers.",
+        "earlier report", "on coastal exposure", True),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it covered all provinces "
+        "in the first two years and the regulators contacted insurers after publication.", "dataset", "", True),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it covered all provinces "
+        "in the first two years and whether the authorities consulted insurers.", "dataset", "", True),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it covered all provinces "
+        "in the first two years and was released on July 15, 2026.", "dataset", "", False),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it covered all provinces "
+        "in the first two years and the release date was accurate.", "dataset", "", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026 (unconfirmed whether all provinces "
+        "were covered during the first three years and the regulators contacted insurers after publication).",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026 (unconfirmed whether all provinces "
+        "were covered during the first three years and the release date was accurate).",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026 (unconfirmed whether the authors "
+        "consulted insurers before publication and sought comments from regulators), although the release date is provisional.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026 (unconfirmed whether the authors "
+        "consulted insurers before publication and sought comments from regulators), although consultation is provisional.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026 (unconfirmed whether the authors "
+        "consulted insurers before publication), although the accompanying dataset's release date is provisional.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026 (unconfirmed whether the authors "
+        "consulted insurers before publication), although the release date for the earlier report on coastal exposure was not yet confirmed.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026. The accompanying dataset's release date is provisional.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although its publication date remains tentative.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has yet to confirm the release date.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has not yet verified the exact date.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher could not confirm "
+        "the release date for the earlier report on coastal exposure.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has yet to confirm "
+        "the release date for the accompanying dataset.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the consultation date is still tentative.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the date of the consultation is still tentative.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has yet to confirm the consultation date.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, and the publisher officially confirmed the issue date.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has not confirmed "
+        "the release date as of this writing.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher had not verified "
+        "the release date for the earlier report on coastal exposure at the time of publication.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although confirmation of the release date is still pending.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although its publication date verification remains outstanding.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has not confirmed "
+        "the consultation date as of this writing.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although confirmation of the consultation date is still pending.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher had not verified the release date "
+        "for the earlier report on urban exposure by July 16, 2026.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has not confirmed the release "
+        "date announcement as of this writing.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has not been able to confirm the release date.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher was unable to confirm the release date.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher hasn’t yet been able to independently "
+        "verify the release date as of this writing.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher was still not able to verify "
+        "the release date.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although its release date couldn’t yet be independently verified.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher was unable to confirm the consultation date.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has not been able to confirm "
+        "the release date for the accompanying dataset.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, and the publisher was not only able to confirm the release date "
+        "but also independently corroborated it.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, and the publisher was not merely able to confirm the release date "
+        "but also independently corroborated it.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date had not been "
+        "independently verified at press time.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date was not independently verified.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date has yet to be formally verified.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date could not have been "
+        "independently confirmed.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date hasn’t yet been "
+        "independently verified.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, and its release date had not been merely "
+        "verified but also independently corroborated.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, and its release date had now been formally established.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the consultation date had not been "
+        "independently verified at press time.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date for the accompanying dataset "
+        "had not been independently verified at press time.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date was still awaiting "
+        "independent verification at press time.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the exact release date remained unknown "
+        "at press time.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date awaits further formal validation.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date remained publicly undetermined.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the consultation date still awaits "
+        "independent verification.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date for the accompanying dataset "
+        "was still awaiting independent verification.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, and the release date had now been independently verified.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date was still awaiting public announcement.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date was still to be determined at press time.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the exact release date had not been independently "
+        "corroborated at press time.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has yet to determine the release date.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the publisher has not corroborated the release date "
+        "as of this writing.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date remained subject to further corroboration.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date could not be independently validated.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the consultation date was still to be determined.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although the release date for the accompanying dataset "
+        "had not been independently corroborated.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, and the publication date had been independently corroborated.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no release date had been confirmed as of press time.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although there was no confirmation of the release date at press time.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no exact date could be independently corroborated.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no independent verification had been received "
+        "for the release date at press time.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, without independent corroboration of the release date.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no consultation date had been confirmed as of press time.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no confirmation of the date of the consultation "
+        "had been received.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although there was no independent confirmation of the release date "
+        "for the accompanying dataset at press time.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no release date had been confirmed "
+        "for the accompanying dataset as of press time.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, and there was no lack of confirmation of the release date.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no confirmation of the release date had been required.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although there was still no confirmed release date at press time.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although there was still no confirmed release date available "
+        "at press time.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no firm release date was available as of press time.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although there was no independently corroborated exact "
+        "publication date at the time of writing.", "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although there was no specific confirmed issue date at press time.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no release date was firm at press time.",
+        "earlier report", "on coastal exposure", False),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although there was no confirmed consultation date at press time.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although there was no confirmed release date "
+        "for the accompanying dataset at press time.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no firm release date was available "
+        "for the accompanying dataset as of press time.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although there was no confirmed release date available "
+        "for the accompanying dataset at press time.", "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, although no confirmed release date was required at press time.",
+        "earlier report", "on coastal exposure", True),
+    ("An earlier report on coastal exposure was released on July 15, 2026, and the publisher provided a confirmed release date at press time.",
+        "earlier report", "on coastal exposure", True),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it was released "
+        "before the report was published.", "dataset", "", False),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it covered all provinces "
+        "before the report was published or whether the release date was correct.", "dataset", "", False),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether all provinces were covered "
+        "during July 2026.", "dataset", "", True),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether its publication date was "
+        "verified during the first year.", "dataset", "", False),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether it was released on that day.",
+        "dataset", "", False),
+    ("The accompanying dataset was released on July 15, 2026 — unconfirmed whether this was correct.",
+        "dataset", "", False),
+    ("The accompanying dataset may have been released on July 15, 2026.",
+        "dataset", "", False),
+])
+def test_approved_artifact_date_distinguishes_source_date_and_separate_question(summary, subject, topic, proved):
+    from agentic_wiki.article_citations import PublicationSource, _approved_other_date
+
+    sources = {"1": PublicationSource("Assessment", ("pdf", "approved-revision"), "2026-07", summary)}
+    assert _approved_other_date(subject, "2026-07-15", sources, ("1",), topic) is proved
+
+
+@pytest.mark.parametrize("copies,precision",
+    [(1, None), (1, "day"), (1, "month"), (2, "day"), (4, "day"), (0, "month")],
+    ids=["undated", "short", "month", "within-budget", "over-budget", "short-month-modes"])
+def test_native_pdf_summary_requires_full_http_rendering_and_the_exact_citation(tmp_path, monkeypatch, copies, precision):
+    import api_server
+    from fastapi.testclient import TestClient
+    from agentic_wiki.wiki_agent import AgenticWikiResponder, SearchHit
+    from test_owner_checks import _editorial_manifest, _review
+    from test_owner_publication_dates import _approve as approve_owner, _date_manifest, _date_review
+    from test_registry_publication import _pdf
+    from test_verified_publication import _database
+
+    title = "Official assessment of interregional disaster financing " * 3 + "and preparedness"
+    occurrence = "pdf-article-occurrence-actual"
+    page = f"registry-source-observation-{occurrence}"
+    summary = ("The assessment identifies distinct risk financing needs across provinces and proposes insurance, "
+        "contingent credit and contingency reserves to meet them. It also recommends support for local authorities "
+        "and reports persistent gaps in access to recovery funding after severe flooding and storms, "
+        "especially among small businesses in areas with limited relief infrastructure.")
+    summary = " ".join([summary] * copies) if copies else (
+        "Flood exposure increased in the study region. Local authorities proposed insurance "
+        "and contingency reserves to cover gaps in disaster recovery funding.")
+    if copies == 1:
+        summary += (" The accompanying dataset and an earlier report on coastal exposure both became "
+            "publicly available on July 16, 2026. An insurance workshop was held on July 20, 2026.")
+    database = _database(tmp_path)
+    with sqlite3.connect(database) as db:
+        _pdf(db, identity="pdf-good", occurrence_id=occurrence, verified=False)
+    manifest = _editorial_manifest(database, kind="pdf_article", identity="pdf-good", occurrence=occurrence,
+        fields={"title": title, "summary": summary},
+        body=f"Climate risk findings\n{title}\n{summary}\nFlood exposure increased in the study region.")
+    staged = _ingest(database, tmp_path, manifest)
+    approve_owner(database, tmp_path, _review(database, tmp_path, staged["candidate_sha256"]))
+    if precision:
+        checked_date = _date_manifest(database, source="pdf", occurrence=occurrence, date="2026-07-15")
+        if precision == "month":
+            import base64
+
+            entry = checked_date["observations"][0]
+            raw = entry["capture"]["text"].replace("2026-07-15", "Jul 2026").encode()
+            entry["capture"].update(text=raw.decode(), bytes_base64=base64.b64encode(raw).decode(),
+                sha256=hashlib.sha256(raw).hexdigest())
+            entry["field_evidence"]["publication_date"].update(
+                excerpt="Jul 2026", source_date_precision="month", date_normalization="month_midpoint")
+        staged = _ingest(database, tmp_path, checked_date)
+        approve_owner(database, tmp_path, _date_review(database, tmp_path, staged["candidate_sha256"]))
+    current_candidate = staged["candidate_sha256"]
+    monkeypatch.setenv("CLIMATE_REGISTRY_DB", str(database))
+    monkeypatch.setenv("CLIMATE_CHAT_ACCESS_DB", str(tmp_path / "access.sqlite"))
+    monkeypatch.delenv("CLIMATE_CHAT_PROVIDER", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    responder = AgenticWikiResponder(tmp_path / "wiki", tmp_path / "sources")
+    monkeypatch.setattr(api_server, "chat_access_store", None)
+    monkeypatch.setattr(api_server, "responder", responder)
+    response = TestClient(api_server.app).post("/api/chat", json={"message": title, "answer_mode": "detailed"})
+    assert response.status_code == 200
+    body = response.json()
+    cite = body["sources"][0]
+    assert cite["path"] == f"wiki/{page}.md"
+    selection = [{"entity_kind": "pdf_article", "entity_id": "pdf-good", "disposition": "approved",
+        "candidate_sha256": current_candidate}]
+    target = acceptance.freeze_target(database, selection)
+    if not precision:
+        assert not cite.get("publication_date") and not cite.get("publication_date_evidence")
+        observed = _observation(target)
+        observed["queries"][0]["answer"] = f"**{summary}** [1]"
+        result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="undated-markdown"))
+        assert result["status"] == "fixture_match", result
+        return
+    assert cite["published_candidate_sha256"] == current_candidate
+    chunk = next(chunk for chunk in responder.kb.chunks if chunk.id == cite["evidence_id"])
+    answer = body["text"]
+    chunks = {chunk.id: chunk for chunk in responder.kb.chunks}
+    hits = [SearchHit(chunks[source["evidence_id"]], 1, "HTTP result") for source in body["sources"]]
+    baseline = responder._offline_answer(title + "?", hits, "en", "detailed")
+    direct = answer.split("Direct answer:\n", 1)[1].split("\n\n", 1)[0]
+    previous_budget = len(baseline)
+    if precision == "month":
+        from agentic_wiki.wiki_agent import _shorten
+
+        baseline_direct = baseline.split("Direct answer:\n", 1)[1].split("\n\n", 1)[0]
+        previous_budget += len(_shorten(hits[0].chunk.text, 520)) - len(baseline_direct)
+        for index, hit in enumerate(hits[:8], start=1):
+            corpus = "raw source" if hit.chunk.corpus == "source" else "wiki"
+            label = f"- [{index}] ({corpus}) {hit.chunk.path} | {hit.chunk.heading}: "
+            preview = next(line[len(label):] for line in baseline.splitlines() if line.startswith(label))
+            previous_budget += len(hit.preview(420)) - len(preview)
+    assert len(answer) <= previous_budget
+    hit, document = {"excerpt": chunk.markdown}, {"page": f"{page}.md"}
+    observed = acceptance.observe_rag(responder.kb, [{"entity_kind": "pdf_article", "entity_id": "pdf-good", "query": title}])
+    observed["activation"] = _observation(target)["activation"]
+    captured_query = observed["queries"][0]
+    current_hit = next(hit for hit in captured_query["hits"] if hit["document_id"] == chunk.path)
+    citation = {**cite, **{key: current_hit[key] for key in ("document_id", "candidate_sha256", "excerpt")}}
+    captured_query.update(answer=answer, hits=[current_hit], citations=[citation])
+    result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="current-http-answer"))
+    if copies == 4:
+        assert summary not in direct
+        assert direct.endswith("[1] (Approved summary shortened. See the cited source for the full summary.)")
+        assert acceptance._native_pdf_summary_answer(answer, hit, document) is None
+        assert result["status"] != "fixture_match", result
+        return
+
+    assert direct == f"{summary} [1]"
+    assert acceptance._native_pdf_summary_answer(answer, hit, document) == (summary, {"1"})
+    assert result["status"] == "fixture_match", result
+    if not copies:
+        for mode in ("brief", "detailed", "executive"):
+            question = f"What are the main findings of {title}?"
+            reply = TestClient(api_server.app).post("/api/chat", json={"message": question, "answerMode": mode})
+            assert reply.status_code == 200
+            body = reply.json()
+            assert body["answer_mode"] == mode and body["agent_mode"] == "offline"
+            assert f"{summary} [1]" in body["text"]
+            assert body["sources"][0]["evidence_id"] == chunk.id
+            assert body["sources"][0]["content_date_precision"] == "month"
+            captured_query.update(query=question, answer=body["text"])
+            result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name=f"native-{mode}"))
+            assert result["status"] == "fixture_match", (mode, result["gaps"], body["text"])
+
+    if copies == 1:
+        from test_chat_evidence import scripted_provider
+
+        context = f"As of today.\n\n1. **{page}** [1]\n{chunk.text}"
+        assert acceptance._native_pdf_summary_answer(context, hit, document) == (summary, {"1"})
+        assert acceptance._native_pdf_summary_answer(context.replace("** [1]", "** [2]"), hit, document) is None
+        assert acceptance._native_pdf_summary_answer(context.replace("identifies", "does not identify"),
+            hit, document) is None
+        assert acceptance._native_pdf_summary_answer("Direct answer:\n [1]\n\n [1]", hit, document) is None
+        assert acceptance._native_pdf_summary_answer(f"Published in 2026-07. [1]\n\n```\n> {summary} [1]\n```",
+            hit, document) is None
+        assert acceptance._native_pdf_summary_answer(answer.replace(summary, summary[:240] + "..."),
+            hit, document) is None
+        incomplete = {key: value for key, value in citation.items() if key not in {
+            "content_date_evidence", "publication_date_evidence", "content_date_basis", "content_date"}}
+        cited_elsewhere = {**citation, "index": 2}
+        captured_query["citations"] = [incomplete, cited_elsewhere]
+        result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="other-number"))
+        assert result["status"] != "fixture_match", result
+        assert any(gap["code"] == "citation_date_metadata_missing" for gap in result["gaps"])
+        captured_query["answer"] = answer.replace(direct, direct + " [2]", 1)
+        result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="both-numbers-cited"))
+        assert result["status"] == "fixture_match", result
+        captured_query["answer"] = answer
+        for field, value in (("candidate_sha256", "f" * 64), ("document_id", "wiki/other.md")):
+            captured_query["citations"] = [{**citation, field: value}, cited_elsewhere]
+            result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name=f"wrong-{field}"))
+            assert result["status"] != "fixture_match", result
+
+        def provider(index, request):
+            if index == 0:
+                return [("search_knowledge", {"query": title, "target": "wiki"})]
+            if index == 1:
+                return [("get_source_details", {"evidence_id": chunk.id})]
+            return f"**Findings**\n\n{summary} [[cite:{chunk.id}]]"
+
+        scripted_provider(responder.chat_evidence, monkeypatch, "openai", provider)
+        response = TestClient(api_server.app).post("/api/chat", json={"message": title, "answer_mode": "detailed"})
+        assert response.status_code == 200
+        markdown = response.json()
+        assert markdown["agent_mode"] == "openai"
+        if precision == "month":
+            assert markdown["text"] == f"### Approved source evidence\n\nPublished in 2026-07. [1]\n\n> {summary} [1]"
+        else:
+            assert markdown["text"] == f"**Findings**\n\n{summary} [1]"
+        rendered_source = markdown["sources"][0]
+        assert rendered_source["index"] == 1 and rendered_source["evidence_id"] == chunk.id
+        complete = {**rendered_source, **{key: current_hit[key] for key in ("document_id", "candidate_sha256", "excerpt")}}
+        missing_date = {key: value for key, value in complete.items() if key not in {
+            "content_date_evidence", "publication_date_evidence", "content_date_basis", "content_date"}}
+        second = {**complete, "index": 2}
+        first_sentence, _, last_sentence = summary.partition(". ")
+        wrong_review = deepcopy(complete)
+        wrong_review["content_date_evidence"]["record_id"] = "f" * 64
+        cases = [
+            ("provider-cited", markdown["text"], [complete, second], "fixture_match"),
+            ("provider-missing-date", markdown["text"], [missing_date, second], "unverified"),
+            ("provider-other-paragraph", markdown["text"] + "\n\nUnrelated finding [2].", [missing_date, second], "unverified"),
+            ("provider-other-claim", markdown["text"] + " Unrelated finding [2].", [missing_date, second], "unverified"),
+            ("provider-other-sentence", f"{summary} Unrelated finding [2].", [missing_date, second], "fail"),
+            ("provider-other-cell", f"| {summary} | [2] |", [missing_date, second], "fail"),
+            ("provider-cell-cited", f"| {summary} [2] | Published in {cite['content_date']}. [2] |",
+                [missing_date, second], "fixture_match"),
+            ("provider-extra-unbound-cell", f"| {summary} [2] | Other observation |", [missing_date, second],
+                "unverified" if precision == "month" else "fixture_match"),
+            ("provider-publication-review-differs", markdown["text"], [wrong_review, second], "fail"),
+            ("provider-group", f"- **{summary}** [1, 2]", [missing_date, second], "fixture_match"),
+            ("provider-adjacent", f"{summary} [1][2]", [missing_date, second], "fixture_match"),
+            ("provider-separate-valid", f"{first_sentence}. [1] {last_sentence} [2]", [complete, second],
+                "unverified" if precision == "month" else "fixture_match"),
+            ("provider-separate-date-missing", f"{first_sentence}. [1] {last_sentence} [2]", [missing_date, second], "fail"),
+            ("provider-denial", markdown["text"] + "\n\nThis is false.", [complete, second], "fail"),
+            ("provider-wrong-candidate", markdown["text"], [{**complete, "candidate_sha256": "f" * 64}, second], "fail"),
+            ("provider-wrong-source", markdown["text"], [{**complete, "document_id": "wiki/other.md"}, second], "fail"),
+            ("provider-uncited", summary, [complete, second], "fail"),
+            ("provider-numeric-link", f"{summary} [2](https://example.org/other)", [complete, second], "fail"),
+            ("provider-numeric-code", f"{summary} `[2]`", [complete, second], "fail"),
+            ("provider-empty", "", [complete, second], "fail"),
+        ]
+        if precision == "month":
+            cases.extend([
+                ("provider-confirmed-heading", f"**Confirmed dataset release date**\n\n{summary} [1]",
+                    [complete], "unverified"),
+                ("provider-neutral-heading", f"Approved source\n\n> {summary} [1]", [complete], "fixture_match"),
+                ("provider-question-heading", f"### Confirmed dataset release date?\n\n{summary} [1]",
+                    [complete], "fixture_match"),
+            ])
+        for case, content, references, expected in cases:
+            captured_query.update(answer=content, citations=references)
+            result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name=case))
+            assert result["status"] == expected, (case, result)
+
+        if precision == "month":
+            request = {"message": title, "answer_mode": "detailed", "context_path": chunk.path}
+            with monkeypatch.context() as offline:
+                offline.setenv("CLIMATE_CHAT_PROVIDER", "offline")
+                response = TestClient(api_server.app).post("/api/chat", json=request)
+            assert response.status_code == 200
+            offline_body = response.json()
+            assert offline_body["agent_mode"] == "offline"
+            assert f"Published in 2026-07. [1]\n\n> {summary} [1]" in offline_body["text"]
+            assert offline_body["sources"][0]["evidence_id"] == chunk.id
+
+            def unavailable(index, request):
+                raise RuntimeError("provider unavailable")
+
+            for model in ("openai", "anthropic"):
+                with monkeypatch.context() as failure:
+                    requests = scripted_provider(responder.chat_evidence, failure, model, unavailable)
+                    response = TestClient(api_server.app).post("/api/chat", json=request)
+                assert requests and response.status_code == 200
+                failed_body = response.json()
+                assert failed_body["agent_mode"] == "offline"
+                assert failed_body["sources"][0]["evidence_id"] == chunk.id
+                assert "Published in 2026-07. [1]" in failed_body["text"]
+                assert "No synthesized final answer was returned; this response is incomplete." in failed_body["text"]
+                assert f"> {summary} [1]" in failed_body["text"]
+
+        expected_day_status = "fail" if precision == "month" else "fixture_match"
+        # A month-level source supplies no exact day, including dates the answer negates or guesses.
+        unsupported_day_status = "unverified" if precision == "month" else "fixture_match"
+        date_cases = [
+            ("month", "The report was published in July 2026.", complete, "fixture_match"),
+            ("wrong-month", "The report was published in August 2026.", complete, "fail"),
+            ("right-month-qualified-outcome", "The report was published in July 2026 "
+                "(unconfirmed whether it influenced legislation).", complete, "fixture_match"),
+            ("wrong-month-qualified-outcome", "The report was published in August 2026 "
+                "(unconfirmed whether it influenced legislation).", complete, "fail"),
+            ("wrong-month-qualified-date", "The report may have been published in August 2026.",
+                complete, "unverified"),
+            ("iso-day", "The report was published on 2026-07-15.", complete, expected_day_status),
+            ("english-day", "The publication date was July 15, 2026.", complete, expected_day_status),
+            ("named-publication-date", f"The publication date for **{title}** was July 15, 2026.",
+                complete, expected_day_status),
+            ("generic-publication-date-of", "The publication date of the report was July 15, 2026.",
+                complete, expected_day_status),
+            ("generic-publication-date-for", "The publication date for this report was July 15, 2026.",
+                complete, expected_day_status),
+            ("generic-date-field-two-objects", "The release date of the accompanying dataset was July 16, 2026, "
+                "and the publication date of the report was July 15, 2026.", complete, expected_day_status),
+            ("generic-publication-date-unsupported-month", "The publication date of the report was August 2026.",
+                complete, "fail"),
+            ("inverted-publication-field", "July 15, 2026 is the publication date of the report.",
+                complete, expected_day_status),
+            ("inverted-publication-field-marks", "July 15, 2026 marks the publication date of the report.",
+                complete, expected_day_status),
+            ("inverted-publication-list", "- July 15, 2026 — Publication date of the report.",
+                complete, expected_day_status),
+            ("inverted-publication-list-wrong-month", "- August 2026 — Publication date of the report.",
+                complete, "fail"),
+            ("inverted-publication-comparison", "July 15, 2026 was before the publication date of the report.",
+                complete, "unverified" if precision == "month" else "fixture_match"),
+            ("inverted-publication-named", f"July 15, 2026 is the publication date for **{title}**.",
+                complete, expected_day_status),
+            ("inverted-publication-field-negative", "July 15, 2026 is not the publication date of the report.",
+                complete, unsupported_day_status),
+            ("inverted-publication-two-objects", "July 16, 2026 is the release date of the accompanying dataset, "
+                "while July 15, 2026 is the publication date of the report.", complete, expected_day_status),
+            ("named-publication-date-alongside-dataset", "The accompanying dataset was released on July 16, 2026, "
+                f"and the publication date for **{title}** was July 15, 2026.", complete, expected_day_status),
+            ("styled-day", "It was published **on July 15, 2026**.", complete, expected_day_status),
+            ("linked-day", "It was published on [July 15, 2026](https://example.org/a).", complete, expected_day_status),
+            ("inline-code-day", "The report was published on `2026-07-15`.", complete, expected_day_status),
+            ("inline-code-month", "The report was published in `2026-07`.", complete, "fixture_match"),
+            ("inline-code-proven-dataset", "The accompanying dataset was released on `2026-07-16`.",
+                complete, unsupported_day_status),
+            ("incidental-modal", "The report, which could guide policy, was published on July 15, 2026.",
+                complete, expected_day_status),
+            ("restrictive-modal", "The report that could guide policy was published on July 15, 2026.",
+                complete, expected_day_status),
+            ("incidental-modal-proven-dataset",
+                "The accompanying dataset, which could guide policy, was released on July 16, 2026.",
+                complete, unsupported_day_status),
+            ("contrast-subject-day", "The report, not the dataset, was published on July 15, 2026.",
+                complete, expected_day_status),
+            ("contrast-subject-proven-dataset",
+                "The accompanying dataset, not the report, was released on July 16, 2026.",
+                complete, unsupported_day_status),
+            ("contrast-and-negated-publication",
+                "The report (not its annex) was not published on July 15, 2026.",
+                complete, unsupported_day_status),
+            ("negation-in-previous-predicate", "The report was not ready but was published on July 15, 2026.",
+                complete, expected_day_status),
+            ("negated-reduced-aside", "The report, not yet peer reviewed, was published on July 15, 2026.",
+                complete, expected_day_status),
+            ("additive-publication-and-finding", "The report was not only published on July 15, 2026 "
+                "but also discussed the insurance and reserves.", complete, expected_day_status),
+            ("negated-publication-with-additive-marker", "The report was not only not published on July 15, 2026 "
+                "but also held back for revisions.", complete, unsupported_day_status),
+            ("additive-proven-dataset", "The accompanying dataset was not only released on July 16, 2026 "
+                "but also informed the report.", complete, unsupported_day_status),
+            ("publication-adjunct", "The report was published, with no peer review, on July 15, 2026.",
+                complete, expected_day_status),
+            ("released-article", "The report was released on July 15, 2026.", complete, expected_day_status),
+            ("released-named-document", f'**{title}** was released on July 15, 2026.', complete, expected_day_status),
+            ("released-current-object", "The institute released this report on July 15, 2026.",
+                complete, expected_day_status),
+            ("released-named-object", f"The institute released **{title}** on July 15, 2026.",
+                complete, expected_day_status),
+            ("released-named-object-wrong-source", f"The institute released **{title}** on July 15, 2026.",
+                {**second, "document_id": "wiki/another-report.md"}, "unverified"),
+            ("issued-quoted-document", f'The report “{title}” was issued on July 15, 2026.', complete, expected_day_status),
+            ("different-title", f'The report \u201c{title} Appendix\u201d was issued on July 16, 2026.', complete,
+                "unverified" if precision == "month" else "fixture_match"),
+            ("different-published-title", f'The report \u201c{title} Appendix\u201d was published on July 16, 2026.',
+                complete, "unverified" if precision == "month" else "fixture_match"),
+            ("released-it", "It was released on July 15, 2026.", complete, expected_day_status),
+            ("issued-it", "It was issued on July 15, 2026.", complete, expected_day_status),
+            ("release-date", "Release date: July 15, 2026.", complete, expected_day_status),
+            ("report-release-date", "The release date of this document was July 15, 2026.", complete, expected_day_status),
+            ("issue-heading", "**Issue date**\n\nJuly 15, 2026.", complete, expected_day_status),
+            ("released-date-first", "On July 15, 2026, it was released.", complete, expected_day_status),
+            ("released-title-active-date-first", f"On July 15, 2026, the institute released **{title}**.",
+                complete, expected_day_status),
+            ("first-released-title", f"**{title}** was first released on July 15, 2026.",
+                complete, expected_day_status),
+            ("title-date-before-other-assertion", f"**{title}** was published on July 15, 2026. "
+                "The study compares insurance and reserves", complete, "unverified"),
+            ("released-correct-month", "It was released in July 2026.", complete, "fixture_match"),
+            ("label-and-value", "**Publication date**\n\nJuly 15, 2026.", complete, expected_day_status),
+            ("short-day", "It was published on the 15th of July.", complete, expected_day_status),
+            ("calendar-day", "It was published on 7/15/2026.", complete, expected_day_status),
+            ("chinese-month", "报告于2026年7月发布。", complete, "fixture_match"),
+            ("chinese-day", "报告于2026年7月15日发布。", complete, expected_day_status),
+            ("chinese-contrast-day", "报告（并非附件）于2026年7月15日发布。", complete, expected_day_status),
+            ("chinese-publication-negation", "报告不是在2026年7月15日发布的。", complete, unsupported_day_status),
+            ("chinese-unrelated-negation", "这不是会议记录，报告于2026年7月15日发布。", complete, expected_day_status),
+            ("inverted-chinese-publication-field", "2026年7月15日是这份报告的发布日期。",
+                complete, expected_day_status),
+            ("inverted-chinese-publication-month", "2026年7月是这份报告的发布日期。",
+                complete, "fixture_match"),
+            ("inverted-chinese-publication-negative", "2026年7月15日不是这份报告的发布日期。",
+                complete, unsupported_day_status),
+            ("chinese-short-day", "报告发布于7月15日。", complete, expected_day_status),
+            ("spanish-month", "El informe se publicó en julio de 2026.", complete, "fixture_match"),
+            ("spanish-day", "El informe se publicó el 15 de julio de 2026.", complete, expected_day_status),
+            ("spanish-short-day", "El informe se publicó el 15 de julio.", complete, expected_day_status),
+            ("different-day", "The publication date was July 16, 2026.", complete, "fail"),
+            ("unconfirmed", "July 15, 2026 is not confirmed as the publication date.", complete, unsupported_day_status),
+            ("qualified", "Publication date: July 15, 2026 (unconfirmed).", complete, unsupported_day_status),
+            ("negative", "It was not published on July 15, 2026.", complete, unsupported_day_status),
+            ("scoped-modal", "The report might have been published on `2026-07-15`.",
+                complete, unsupported_day_status),
+            ("scoped-negation", "The report, which could guide policy, was not published on `2026-07-15`.",
+                complete, unsupported_day_status),
+            ("proven-event", "An insurance workshop was held on July 20, 2026.", complete, unsupported_day_status),
+            ("proven-event-with-qualified-coverage", "An insurance workshop was held on July 20, 2026 "
+                "(unconfirmed whether coastal districts participated).", complete, unsupported_day_status),
+            ("proven-event-with-dash-qualified-coverage", "An insurance workshop was held on July 20, 2026 "
+                "— unconfirmed whether coastal districts participated.", complete, unsupported_day_status),
+            ("different-event-with-qualified-coverage", "An insurance briefing was held on July 20, 2026 "
+                "(unconfirmed whether coastal districts participated).", complete, unsupported_day_status),
+            ("different-event-with-dash-qualified-coverage", "An insurance briefing was held on July 20, 2026 "
+                "— unconfirmed whether coastal districts participated.", complete, unsupported_day_status),
+            ("event", "The report discusses a conference held on July 15, 2026.", complete, unsupported_day_status),
+            ("warning-issued", "The flood warning was issued on July 15, 2026.", complete, unsupported_day_status),
+            ("unconfirmed-issue", "It may have been issued on July 15, 2026.", complete, unsupported_day_status),
+            ("other-report", "Another report was released on July 16, 2026.", complete, unsupported_day_status),
+            ("other-article-publication", "A different article was published on July 16, 2026.",
+                complete, unsupported_day_status),
+            ("dataset-field", "Dataset release date: July 16, 2026.", complete, unsupported_day_status),
+            ("dataset-qualified-coverage", "The accompanying dataset was released on July 16, 2026 "
+                "(unconfirmed whether it covered all provinces).", complete, unsupported_day_status),
+            ("dataset-qualified-unproved-day", "The accompanying dataset was released on July 15, 2026 "
+                "(unconfirmed whether it covered all provinces).", complete, unsupported_day_status),
+            ("earlier-report-qualified-consultation", "An earlier report on coastal exposure was released on July 16, 2026 "
+                "(unconfirmed whether regional authorities were consulted).", complete, unsupported_day_status),
+            ("local-other-subject", "Another report covers coastal exposure. It was released on July 16, 2026.",
+                complete, unsupported_day_status),
+            ("possessive-article", "The report discusses financing. Its release date was July 15, 2026.",
+                complete, expected_day_status),
+            ("possessive-other-report", "An earlier report covers coastal exposure. Its release date was July 16, 2026",
+                complete, unsupported_day_status),
+            ("earlier-wrong-topic", "An earlier report on urban risks covers coastal exposure. "
+                "Its release date was July 16, 2026.", complete, "unverified"),
+            ("earlier-correct-topic", "An earlier report on coastal exposure addresses urban risks. "
+                "It was published on July 16, 2026.", complete, unsupported_day_status),
+            ("possessive-dataset", "The accompanying dataset covers coastal exposure. Its publication date was July 16, 2026.",
+                complete, unsupported_day_status),
+            ("possessive-dataset-prior-line", "The accompanying dataset covers coastal exposure. [1]\n\n"
+                "Its release date was July 16, 2026.", complete, unsupported_day_status),
+            ("possessive-current-prior-line", "The report covers financing. [1]\n\n"
+                "Its release date was July 15, 2026.", complete, expected_day_status),
+            ("published-dataset", "The accompanying dataset was published on July 16, 2026.", complete, unsupported_day_status),
+            ("dataset-pronoun", "The accompanying dataset covers coastal exposure. It was published on July 16, 2026.",
+                complete, unsupported_day_status),
+            ("dataset-object", "The institute released the accompanying dataset on July 16, 2026.",
+                complete, unsupported_day_status),
+            ("dataset-relative", "The report draws on the accompanying dataset, which was published on July 16, 2026.",
+                complete, unsupported_day_status),
+            ("dataset-relative-unproved", "The report draws on the accompanying dataset, which was published on July 17, 2026.",
+                complete, "unverified"),
+            ("dataset-compared-to-current-relative", "The accompanying dataset accompanies this report, which was published "
+                "on July 15, 2026.", complete, expected_day_status),
+            ("dataset-before-month-title", "The accompanying dataset was published on July 16, 2026, while "
+                f"**{title}** was published on July 15, 2026.", complete, expected_day_status),
+            ("month-title-before-dataset", f"**{title}** was released on July 15, 2026, and "
+                "the accompanying dataset was released on July 16, 2026.", complete, expected_day_status),
+            ("front-while-dataset", "While the accompanying dataset was published on July 16, 2026, "
+                f"**{title}** was published in July 2026.", complete, unsupported_day_status),
+            ("front-while-title", f"While **{title}** was published on July 15, 2026, the accompanying dataset "
+                "was published on July 16, 2026.", complete, expected_day_status),
+            ("front-while-prior", "While an earlier report on coastal exposure was released on July 16, 2026, "
+                f"**{title}** was released in July 2026.", complete, unsupported_day_status),
+            ("unordered-list-front-while", "- While the accompanying dataset was released on July 16, 2026, "
+                f"**{title}** was published in July 2026.", complete, unsupported_day_status),
+            ("ordered-list-front-while", f"12. While **{title}** was published on July 15, 2026, "
+                "the accompanying dataset was released on July 16, 2026.", complete, expected_day_status),
+            ("dataset-reversed-ambiguity", "The accompanying dataset compares this report. It was published on July 16, 2026.",
+                complete, "unverified"),
+            ("ambiguous-referent", "The report compares the accompanying dataset. Its release date was July 15, 2026.",
+                complete, "unverified" if precision == "month" else "fixture_match"),
+            ("different-reference", "It was released on July 16, 2026.",
+                {**second, "document_id": "wiki/another-report.md"}, "unverified"),
+            ("unmatched-evidence", "It was published in July 2026.", {**missing_date, "index": 2}, "unverified"),
+        ]
+        for case, claim, source, expected in date_cases:
+            number = source["index"]
+            captured_query.update(answer=f"{summary} [1]\n\n{claim} [{number}]", citations=[complete, source])
+            result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name=f"date-{case}"))
+            assert result["status"] == expected, (case, result)
+            if expected == "fail":
+                assert any(gap["code"] == "chat_publication_date_differs" for gap in result["gaps"])
+            if case == "earlier-wrong-topic":
+                assert any(gap["code"] == "chat_publication_date_subject_unverified" for gap in result["gaps"])
+            if case == "title-date-before-other-assertion":
+                assert any(gap["code"] == "chat_publication_date_unverified" for gap in result["gaps"])
+            if case == "ambiguous-referent" and precision == "month":
+                assert any(gap["code"] == "chat_publication_date_subject_unverified" for gap in result["gaps"])
+        if precision == "month":
+            previous_query = captured_query["query"]
+            for case, question, date_claim, expected in (
+                ("spoken-day", f"When did {title} first appear?",
+                    "The report first appeared on July 15, 2026.", "unverified"),
+                ("spoken-month", f"When did {title} first appear?",
+                    "The report first appeared in July 2026.", "fixture_match"),
+                ("spoken-negation", f"When did {title} first appear?",
+                    "The report didn’t first appear on July 15, 2026.", "unverified"),
+                ("spoken-summary-day", f"What were the main findings of {title}?",
+                    "The report came out on July 15, 2026.", "unverified"),
+                ("spoken-summary-month", f"What were the main findings of {title}?",
+                    "The report became available online in July 2026.", "fixture_match"),
+                ("compound-unbound-day", f"What were the main findings of {title}?",
+                    "On July 15, 2026, the report came out and outlined financing gaps.", "unverified"),
+            ):
+                captured_query.update(query=question,
+                    answer=f"{summary} [1]\n\n{date_claim} [1]", citations=[complete])
+                result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name=case))
+                assert result["status"] == expected, (case, result)
+            captured_query["query"] = previous_query
+            captured_query["answer"] = (
+                f"{summary} [1]\n\n```python\npublished_on = \"2026-07-15\"\nrefs = [2]\n```")
+            result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="code-block"))
+            # Fenced code supplies no source evidence about this date. The source quote
+            # remains retrieved, and the application does not interpret the code as a date claim.
+            assert result["status"] == "unverified", result
+            assert "chat_publication_date_differs" not in {gap["code"] for gap in result["gaps"]}
+            structured = [
+                ("verified-json-date", "json", '{"index":1,"publication_date":"2026-07"}', "fixture_match"),
+                ("verified-unlabelled-date", "", '{\n\n"index":1,"publication_date":"2026-07"}', "fixture_match"),
+                ("unsupported-json-confirmation", "json", '{"index":1,"dataset_release_confirmed":true}', "unverified"),
+                ("unsupported-json-extra-field", "json",
+                    '{"index":1,"publication_date":"2026-07","dataset_release_confirmed":true}', "unverified"),
+                ("unsupported-json-other-source", "json", '{"index":2,"publication_date":"2026-07"}', "unverified"),
+                ("unsupported-json-day", "json", '{"index":1,"publication_date":"2026-07-15"}', "unverified"),
+                ("unsupported-duplicated-json-date", "json",
+                    '{"index":1,"publication_date":"2026-07-15","publication_date":"2026-07"}', "unverified"),
+            ]
+            for case, format_, payload, status in structured:
+                captured_query["answer"] = f"{summary} [1]\n\n```{format_}\n{payload}\n```"
+                result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name=case))
+                assert result["status"] == status, (case, result)
+        captured_query.update(answer=f"{summary} [1]\n\n| Issue date | July 15, 2026 [1] |", citations=[complete])
+        result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="table-issue-date"))
+        assert result["status"] == expected_day_status, result
+
+        def date_provider(index, request):
+            if index < 2:
+                return provider(index, request)
+            return (f"{summary} [[cite:{chunk.id}]]\n\nIt was issued on July 15, 2026. "
+                f"[[cite:{chunk.id}]] The conference was held on July 15, 2026.")
+
+        scripted_provider(responder.chat_evidence, monkeypatch, "openai", date_provider)
+        response = TestClient(api_server.app).post("/api/chat", json={"message": title, "answer_mode": "detailed"})
+        assert response.status_code == 200
+        after = response.json()
+        if precision == "month":
+            assert f"Published in 2026-07. [1]\n\n> {summary} [1]" in after["text"]
+            assert "July 15, 2026" not in after["text"]
+        else:
+            assert "It was issued on July 15, 2026. [1]" in after["text"]
+            assert "The conference was held on July 15, 2026." in after["text"]
+        assert after["sources"][0]["index"] == 1 and after["sources"][0]["evidence_id"] == chunk.id
+    responder.kb._approved_dates = False
+    unapproved = responder._offline_answer(title, [SearchHit(chunk, 1, "exact title")], "en", "detailed")
+    assert f"Direct answer:\n{summary} [1]" not in unapproved
+
+
+def test_evidence_answer_reserves_independent_dates_and_marks_over_budget_sources():
+    from agentic_wiki.article_citations import (
+        APPROVED_EVIDENCE_HEADING, FULL_SOURCE_POINTER, PublicationSource,
+        approved_publication_answer, unsupported_publication_evidence,
+    )
+
+    opening = "Flood exposure rose in the study region."
+    caveat = "The publisher has not confirmed a release date for the accompanying dataset."
+    summary = opening + " " + "The report discusses insurance and reserves. " * 40 + caveat
+    records = {
+        "1": PublicationSource("Assessment", ("pdf", "version1"), "2026-07", summary),
+        "2": PublicationSource("Unrelated", ("article", "version2"), "2026-08-18", "Recovery costs increased."),
+        "3": PublicationSource("Source with no verified date", (None, None), None),
+        "4": PublicationSource("Other report", ("different", "version4"), "2026-09-10", "Contingency funds expanded."),
+    }
+    budget = 375
+    answer = approved_publication_answer(records, budget)
+    assert len(answer) <= budget
+    assert f"> {opening} [1]" in answer and f"{FULL_SOURCE_POINTER} [1]" in answer
+    assert f"{FULL_SOURCE_POINTER} [3]" in answer
+    assert "Published in 2026-07. [1]" in answer
+    assert "Published in 2026-08-18. [2]" in answer and "> Recovery costs increased. [2]" in answer
+    assert "Published in 2026-09-10. [4]" in answer and "> Contingency funds expanded. [4]" in answer
+    assert summary not in answer
+    assert not unsupported_publication_evidence(answer, records)
+    assert unsupported_publication_evidence(answer.replace("> " + opening + " [1]",
+        "> " + opening + " [2]"), records)
+    assert unsupported_publication_evidence(answer.replace("Published in 2026-07. [1]",
+        "Published in 2026-07-15. [1]"), records)
+
+    complete = approved_publication_answer(records, len(summary) + budget)
+    assert complete.startswith(APPROVED_EVIDENCE_HEADING)
+    assert f"> {summary} [1]" in complete
+    assert not unsupported_publication_evidence(complete, records)
+    assert unsupported_publication_evidence(complete + "\n\nThe dataset release is confirmed.", records)
+
+
+def test_compound_event_evidence_reserves_approved_dates_before_long_article_quotes():
+    from agentic_wiki.article_citations import (
+        FULL_SOURCE_POINTER, PublicationSource, approved_publication_answer, covers_approved_event_evidence,
+        meeting_publication_source, unsupported_publication_evidence,
+    )
+    from climate_registry.meeting_sections import approved_meeting_answer_fields
+
+    article = PublicationSource("Assessment", ("publication", "revision"), "2026-07",
+        "Flood exposure increased. " + "The report discusses local contingency reserves. " * 40)
+    meeting = {"start_date": "2027-06-10", "end_date": "2027-06-12", "deadline_date": "2027-05-01",
+        "deadline_type": "registration", "date_precision": "day", "location": "New York"}
+    event = meeting_publication_source("World Climate Summit 2027", "event", "event-revision",
+        approved_meeting_answer_fields(meeting))
+    records = {"1": article, "2": event}
+    answer = approved_publication_answer(records, 300)
+    assert len(answer) <= 300
+    assert f"{FULL_SOURCE_POINTER} [1]" in answer
+    assert "Published in 2026-07. [1]" in answer
+    assert "2. **World Climate Summit 2027** [2]\nDate(s): 2027-06-10\nEnd date: 2027-06-12" in answer
+    assert "Registration deadline: 2027-05-01" in answer
+    assert "Location: New York" in answer
+    assert not unsupported_publication_evidence(answer, records)
+    assert unsupported_publication_evidence(answer.replace("Location: New York", "Location: Sydney"), records)
+    assert covers_approved_event_evidence(answer, records, {"2"})
+    assert not covers_approved_event_evidence(answer.replace("Location: New York", "Location: Sydney"), records, {"2"})
+    assert not covers_approved_event_evidence(answer.replace("\nLocation: New York", ""), records, {"2"})
+    for index in (1, 2):
+        assert not covers_approved_event_evidence(answer + f"\n\nThe event is in Sydney. [{index}]", records, {"2"})
+    assert not covers_approved_event_evidence(answer.replace("**World Climate Summit 2027** [2]", "**World Climate Summit 2027** [1]"),
+        records, {"2"})
+    assert approved_publication_answer({"2": event}, 145, event_allowance=145).endswith(f"{FULL_SOURCE_POINTER} [2]")
+    standalone = approved_publication_answer({"2": event}, 145, event_allowance=300)
+    assert len(standalone) <= 300 and covers_approved_event_evidence(standalone, {"2": event}, {"2"})
+
+
+def test_approved_event_keeps_source_paragraphs_together_for_chat_and_acceptance():
+    from agentic_wiki.article_citations import (
+        approved_publication_answer, covers_approved_event_evidence, meeting_publication_source,
+    )
+    from climate_registry.meeting_sections import approved_meeting_answer_fields
+
+    wording = "The sessions take place in November.\r\n\r\nRegistration information follows separately."
+    fields = approved_meeting_answer_fields({"raw_date": wording, "start_date": "2027-11-08",
+        "end_date": "2027-11-19", "date_precision": "day", "location": "Addis Ababa"})
+    source = meeting_publication_source("Conference", "event", "version", fields)
+    answer = approved_publication_answer({"1": source}, 900)
+    assert "Date(s): 2027-11-08 to 2027-11-19\n" in answer
+    assert wording.replace("\r\n", "\n") in answer
+    assert covers_approved_event_evidence(answer, {"1": source}, {"1"})
+    assert not covers_approved_event_evidence(
+        answer.replace("follows separately", "closes tomorrow"), {"1": source}, {"1"})
+
+
+def test_approved_article_answer_keeps_each_date_role_precision_and_citation():
+    from agentic_wiki.article_citations import approved_publication_answer, publication_source, unsupported_publication_evidence
+
+    source = publication_source({"path": "wiki/article-good.md", "published_candidate_sha256": "a" * 64,
+        "content_date_basis": "publication_date", "content_date": "2026-07", "content_date_precision": "month",
+        "source_dates": {"updated_date": {"value": "2026-08-15", "precision": "month"},
+            "revision_date": {"value": "2026-09-02", "precision": "day"}}}, summary="Approved article summary.")
+    records = {"1": source}
+    answer = approved_publication_answer(records, 300)
+    assert "Published in 2026-07. [1]" in answer
+    assert "Last updated in 2026-08. [1]" in answer
+    assert "Last revised on 2026-09-02. [1]" in answer
+    assert not unsupported_publication_evidence(answer, records)
+    for edited in (answer.replace("\n\nLast updated in 2026-08. [1]", ""),
+            answer.replace("Last updated in 2026-08.", "Last updated on 2026-08-15."),
+            answer.replace("Last revised on 2026-09-02. [1]", "Last revised on 2026-09-02. [2]")):
+        assert unsupported_publication_evidence(edited, records)
+
+
+def test_article_date_claims_keep_proved_raw_answers_and_flag_wrong_or_missing_evidence():
+    from agentic_wiki.article_citations import PublicationSource, article_date_answer_gaps
+
+    records = {
+        "1": PublicationSource("Northern survey", ("article/northern", "current"), "2026-09-19",
+            "The survey identifies gaps in recovery funding.", change_dates=(("updated_date", "2026-10-15"),
+                ("revision_date", "2026-10-16"))),
+        "2": PublicationSource("Southern survey", ("article/southern", "current"), "2026-09-19",
+            "Regional reserves cannot cover flood losses.", change_dates=(("updated_date", "2026-10-16"),)),
+    }
+    summary = "The survey identifies gaps in recovery funding. [1]"
+    question = "Could you let me know the revision date for Northern survey?"
+    correct = "Northern survey was last revised on October 16, 2026. [1]\n\n" + summary
+    assert not article_date_answer_gaps(correct, records, question)
+    assert article_date_answer_gaps(summary, records, question) == {"1"}
+    assert article_date_answer_gaps(correct.replace("October 16", "October 15"), records, question) == {"1"}
+    assert article_date_answer_gaps(correct.replace("2026. [1]", "2026. [2]"), records, question) == {"1"}
+    assert article_date_answer_gaps("Southern survey was revised on October 16, 2026. [2]", records, "") == {"2"}
+    assert article_date_answer_gaps("Southern survey's revision date is confirmed. [2]", records, "") == {"2"}
+    assert not article_date_answer_gaps("Southern survey was updated on 2026-10-16. [2]", records, "")
+    assert not article_date_answer_gaps(summary, records, "What did Northern survey find when it examined reserves?")
+
+
+def test_article_date_claims_require_correct_polarity_and_sufficient_approved_precision():
+    from agentic_wiki.article_citations import PublicationSource, article_date_answer_gaps
+
+    records = {
+        "1": PublicationSource("Northern survey", ("article/northern", "current"), "2026-09-19",
+            "The survey identifies gaps in recovery funding.", change_dates=(("revision_date", "2026-10-16"),)),
+        "2": PublicationSource("Southern survey", ("article/southern", "current"), "2026-07"),
+    }
+    for incorrect in ("The report was not revised on October 16, 2026. [1]",
+            "这篇报告并未在 2026-10-16 修订。 [1]",
+            "The report was not published on September 19, 2026. [1]",
+            "The report has no confirmed revision date. [1]",
+            "The report's revision date hasn't been confirmed. [1]",
+            "The revision date had not been independently verified. [1]",
+            "The publisher did not confirm a revision date for the report. [1]",
+            "The report has never been revised. [1]", "这篇报告从未修订过。 [1]",
+            "The report was revised after October 16, 2026. [1]"):
+        assert article_date_answer_gaps(incorrect, records, "") == {"1"}
+    for correct in ("The report was not revised on October 15, 2026. [1]",
+            "The report was not revised on October 15, 2026, but it was on October 16, 2026. [1]",
+            "The report was not only revised on October 16, 2026. [1]",
+            "The report was revised, with no peer review, on October 16, 2026. [1]",
+            "The report, not the dataset, was revised on October 16, 2026. [1]",
+            "The report was revised after October 15, 2026. [1]",
+            "The report was revised before October 17, 2026. [1]",
+            "Revision date: 2026-10-16. [1]", "The report has been revised. [1]",
+            "Southern survey has no confirmed revision date. [2]",
+            "Southern survey was not published on August 15, 2026. [2]"):
+        assert not article_date_answer_gaps(correct, records, "")
+    assert article_date_answer_gaps("Southern survey was not published on July 15, 2026. [2]", records, "") == {"2"}
+    assert article_date_answer_gaps("Southern survey was published after July 15, 2026. [2]", records, "") == {"2"}
+    assert not article_date_answer_gaps("Southern survey was published after June 2026. [2]", records, "")
+
+
+def test_article_date_role_claims_require_positive_proof_without_rewriting_the_quote():
+    from agentic_wiki.article_citations import PublicationSource, article_date_answer_gaps
+
+    summary = "The publication discusses revised risk assumptions."
+    records = {
+        "1": PublicationSource("Northern survey", ("article/northern", "current"), "2026-09-19", summary,
+            change_dates=(("revision_date", "2026-10-16"),)),
+        "2": PublicationSource("Southern survey", ("article/southern", "current"), None, "Flood loss findings."),
+    }
+    for unproved in ("No revisions have been made to the report. [1]", "这篇报告没有过任何修订。 [1]",
+            "The report's revision date is yet to be confirmed. [1]", "这篇报告的修订日期还没有确认。 [1]",
+            "The revision date is yet to be confirmed, but the report was revised on October 16, 2026. [1]",
+            "There is no evidence that the report was revised. [1]",
+            "It is unclear whether the report was revised on October 16, 2026. [1]",
+            "The report could have been revised on October 16, 2026. [1]",
+            "The report would have been revised on October 16, 2026. [1]",
+            "The report could have been revised. [1]",
+            "The report couldn't have been revised on October 15, 2026. [1]",
+            "The report's revision date could be confirmed. [1]",
+            "The report (which was first published on September 20, 2026) was revised on October 16, 2026. [1]",
+            "The report, which was never revised, was published on September 19, 2026. [1]",
+            "The accompanying dataset contains funding data, but the report was never revised. [1]",
+            "The accompanying dataset contains funding data, and the report was revised on October 14, 2026. [1]",
+            "The accompanying dataset is unchanged, yet the report was revised on October 14, 2026. [1]",
+            "The accompanying dataset is unchanged, although the report was revised on October 14, 2026. [1]",
+            "The accompanying dataset is unchanged, yet the full report was revised on October 14, 2026. [1]",
+            "The accompanying dataset is unchanged, although the final report was revised on October 14, 2026. [1]",
+            "The accompanying dataset is unchanged, although the final report has never been revised. [1]",
+            "The accompanying dataset is unchanged, although the full report has not undergone any revisions. [1]",
+            "The accompanying dataset is unchanged, but the full report has not received any revisions. [1]",
+            "The accompanying dataset is unchanged, but no revisions have been made to the full report. [1]",
+            "The accompanying dataset is unchanged, yet the assessment has seen no substantive revisions. [1]",
+            "The accompanying dataset is unchanged, yet the final report was updated on October 16, 2026. [1]",
+            "The accompanying dataset is unchanged, yet the full report was revised in October 2026. [1]",
+            "The accompanying dataset is unchanged, yet this assessment was revised on October 14, 2026. [1]",
+            "The accompanying dataset was released on July 15, 2026, and the expanded report was revised "
+                "before October 16, 2026. [1]",
+            "The accompanying dataset has the latest funding figures, although the report was never revised. [1]",
+            "The accompanying dataset is unchanged, notwithstanding that the report was revised on October 14, 2026. [1]",
+            "The accompanying dataset is unchanged, notwithstanding that the report's provisional revision date was October 14, 2026. [1]",
+            "The accompanying dataset is unchanged, notwithstanding that the report's actual revision date is unknown. [1]",
+            "The accompanying dataset is unchanged, and some commentators suspect that the report was revised on October 16, 2026. [1]",
+            "The report (first published September 20, 2026) was revised on October 16, 2026. [1]",
+            "The report — first published on September 20, 2026 — was revised on October 16, 2026. [1]",
+            "这篇报告（于 2026-09-20 首次发表）于 2026-10-16 修订。 [1]",
+            "这篇报告是否在 2026-10-16 修订仍不清楚。 [1]"):
+        assert article_date_answer_gaps(f"{summary} [1]\n\n{unproved}", records, "") == {"1"}
+    assert not article_date_answer_gaps(f"> {summary} [1]", records, "")
+    assert not article_date_answer_gaps("The authors revised their risk assumptions. [1]", records, "")
+    assert not article_date_answer_gaps("The publication discusses risk assumptions. [1]", records, "")
+    assert not article_date_answer_gaps("The report gives an update on regional risk. [1]", records, "")
+    assert not article_date_answer_gaps("The report, which covers reserves, was revised on October 16, 2026. [1]", records, "")
+    assert not article_date_answer_gaps(
+        "The report (which was first published on September 19, 2026) was revised on October 16, 2026. [1]", records, "")
+    for supported in (
+        "The accompanying dataset contains funding data, and the report was revised on October 16, 2026. [1]",
+        "The accompanying dataset is unchanged, yet the report was revised on October 16, 2026. [1]",
+        "The accompanying dataset is unchanged, although the report was revised on October 16, 2026. [1]",
+        "The accompanying dataset follows the report’s recommendations for revising flood models. [1]",
+        "The accompanying dataset is unchanged, yet the report gives an update on regional risk. [1]",
+        "The report was revised on October 16, 2026, and the accompanying dataset contains funding data. [1]",
+        "The accompanying dataset was released on July 15, 2026. [1]",
+        "An earlier report was released between July 15, 2026 and July 21, 2026. [2]",
+        "The accompanying dataset is unchanged, yet the full report discusses revisions to flood models. [1]",
+        "The accompanying dataset is unchanged, and the report discusses updates to loss estimates. [1]",
+        "The accompanying dataset is unchanged, although the full report discusses revisions to the flood models. [1]",
+        "The accompanying dataset was released on July 15, 2026, and the report was revised on October 16, 2026. [1]",
+        "The report (first published September 19, 2026) was revised on October 16, 2026. [1]",
+        "The report — first published on September 19, 2026 — was revised on October 16, 2026. [1]",
+        "这篇报告（于 2026-09-19 首次发表）于 2026-10-16 修订。 [1]",
+        "这篇报告（研究范围涵盖三省）于 2026-10-16 修订。 [1]",
+    ):
+        assert not article_date_answer_gaps(supported, records, "")
+    assert article_date_answer_gaps(
+        "The accompanying dataset contains funding data, and Northern survey was revised on October 16, 2026. [2]",
+        records, "") == {"1"}
+    assert not article_date_answer_gaps("Southern survey has no confirmed revision date. [2]", records, "")
+    assert not article_date_answer_gaps("Southern survey's revision date could not be confirmed. [2]", records, "")
+    uncertainty = "The earlier draft could have been revised before publication."
+    retained = {"3": PublicationSource("Retained report", ("article/retained", "current"), "2026-09-19", uncertainty)}
+    assert not article_date_answer_gaps(f"> {uncertainty} [3]", retained, "")
+    assert article_date_answer_gaps("Southern survey was revised on October 16, 2026. [2]", records, "") == {"2"}
+    assert article_date_answer_gaps('```json\n{"revision_date_confirmed":false}\n```', {"1": records["1"]}, "") == {"1"}
+
+
+def test_article_version_status_requires_approved_revision_evidence():
+    from agentic_wiki.article_citations import PublicationSource, article_date_answer_gaps
+
+    summary = "The accompanying dataset has stayed unchanged since its July release."
+    records = {
+        "1": PublicationSource("Northern survey", ("article/northern", "current"), "2026-09-19", summary,
+            change_dates=(("updated_date", "2026-10-15"), ("revision_date", "2026-10-16"))),
+        "2": PublicationSource("Southern survey", ("article/southern", "current"), "2026-08-01", "",
+            change_dates=(("updated_date", "2026-10-20"), ("revision_date", "2026-10-18"))),
+    }
+    for unsupported in (
+        "The full report has remained unchanged since its first edition. [1]",
+        "The full report has remained unchanged since it first appeared. [1]",
+        "The first edition is still the only version of the full report. [1]",
+        "这篇报告自初版以来没有发生任何改动。 [1]",
+        "初版仍是这份报告的唯一版本。 [1]",
+        "The report has remained unchanged since September 19, 2026. [1]",
+        "The report has remained unchanged since its last revision on October 15, 2026. [1]",
+    ):
+        assert article_date_answer_gaps(unsupported, records, "") == {"1"}
+    assert article_date_answer_gaps(
+        "Southern survey has remained unchanged since its last revision on October 18, 2026. [2]", records, "") == {"2"}
+    for supported in (
+        "The report has remained unchanged since its last revision on October 16, 2026. [1]",
+        "Northern survey has remained unchanged since October 20, 2026. [1]",
+        "The accompanying dataset has remained unchanged since July 15, 2026. [1]",
+        f"> {summary} [1]",
+    ):
+        assert not article_date_answer_gaps(supported, records, "")
+
+
+def test_monthly_source_keeps_its_complete_qualified_quote_and_cannot_prove_a_bare_day():
+    from agentic_wiki.article_citations import cited_publication_dates, publication_source, retain_publication_month
+
+    first = "An earlier report on coastal exposure was released on July 15, 2026."
+    last = "The publisher then withdrew that date and has not confirmed when the report was released."
+    summary = f"{first} {last}"
+    record = {"index": 1, "title": "Coastal financing assessment", "canonical_url": "https://example.org/assessment",
+        "published_candidate_sha256": "a" * 64, "content_date": "2026-07",
+        "content_date_basis": "publication_date", "content_date_precision": "month", "_publication_summary": summary}
+    sources = {"1": publication_source(record, summary=summary)}
+    claim = f"{first} [1]"
+
+    assert [item.subject for item in cited_publication_dates(claim, sources)] == ["unknown"]
+    assert [item.subject for item in cited_publication_dates(f"> {claim}", sources)] == ["unknown"]
+    assert not list(cited_publication_dates(f"> {summary} [1]", sources))
+    assert retain_publication_month(claim, [record]) == "Release date unclear. [1]"
+    related = ("The earlier report, which reviews coastal exposure, was released on July 15, 2026. [1]")
+    assert retain_publication_month(related, [record]) == (
+        "The earlier report, which reviews coastal exposure, was released (date unclear). [1]")
+    coordinated = ("The assessment reviews coastal exposure, alongside a report released on July 15, 2026. [1]")
+    assert retain_publication_month(coordinated, [record]) == (
+        "The assessment reviews coastal exposure, alongside a report released (date unclear). [1]")
+    for heading in ("**Confirmed report release date**", "### Report release date confirmed"):
+        response = f"{heading}\n\n{summary} [1]"
+        safe = retain_publication_month(response, [record])
+        prefix = "### " if heading.startswith("### ") else ""
+        assert safe == f"{prefix}Approved source\n\n> {summary} [1]"
+        assert len(safe) <= len(response)
+        incomplete = f"{heading}\n\n{claim}"
+        assert retain_publication_month(incomplete, [record]) == f"{prefix}Release date\n\nRelease date unclear. [1]"
+        public_month = f"{heading}\n\nThe report was released in July 2026. [1]"
+        assert retain_publication_month(public_month, [record]) == public_month
+    for heading in ("Report release date unconfirmed", "Confirmed report release date?",
+            "Confirmed findings about the dataset release date", "Key findings"):
+        response = f"{heading}\n\n{summary} [1]"
+        assert retain_publication_month(response, [record]) == response
+    headed_quote = f"### Confirmed report release date\n\nThe approved report gives this context:\n\n> {summary} [1]"
+    assert retain_publication_month(headed_quote, [record]) == (
+        f"### Approved source\n\nThe approved report gives this context:\n\n> {summary} [1]")
+    next_section = headed_quote.replace("The approved report gives this context:", "### Another source's context")
+    assert retain_publication_month(next_section, [record]) == next_section
+    fenced_heading = headed_quote.replace("### Confirmed report release date", "```markdown\n### Confirmed report release date\n```")
+    assert retain_publication_month(fenced_heading, [record]) == fenced_heading
+    approved_month = "The report discusses financing and was published in July 2026."
+    approved_month_record = {**record, "_publication_summary": approved_month}
+    typed_heading = f"### Confirmed publication date\n\nPublisher record:\n\n> {approved_month} [1]"
+    assert retain_publication_month(typed_heading, [approved_month_record]) == typed_heading
+    for cited_heading in ("### Report release date confirmed [1]", "### Confirmation of the report release date [1]",
+            "### Report release date confirmed ([1])", "### Report release date confirmed（[1]）"):
+        framed = f"{cited_heading}\n\nThe source gives context:\n\n> {summary} [1]"
+        assert retain_publication_month(framed, [record]) == (
+            f"### Approved source [1]\n\nThe source gives context:\n\n> {summary} [1]")
+    for quoted_marker in ("`[1]`", "[1](https://example.org/reference)"):
+        literal_heading = f"### Report release date confirmed {quoted_marker}\n\n> {summary} [1]"
+        assert retain_publication_month(literal_heading, [record]) == (
+            f"### Approved source {quoted_marker}\n\n> {summary} [1]")
+    source_two = {**record, "index": 2, "title": "Other approved report", "canonical_url": "https://example.org/other",
+        "published_candidate_sha256": "b" * 64, "_publication_summary": "The report studies health outcomes."}
+    distinct_heading = f"### Report release date confirmed [2]\n\n> {summary} [1, 2]"
+    assert retain_publication_month(distinct_heading, [record, source_two]) == (
+        f"### Release date [2]\n\n> {summary} [1, 2]")
+    resolved_heading = (
+        f"### Report release date confirmed [2]\n\nThe report was published in July 2026. [2]\n\n> {summary} [1, 2]")
+    assert retain_publication_month(resolved_heading, [record, source_two]) == resolved_heading
+    date_pending = "The publisher has not confirmed a release date for the accompanying dataset."
+    no_day_record = {**record, "_publication_summary": date_pending}
+    known_report = "The report was published in July 2026. [1]"
+    for title in ("### Dataset release date: confirmed", "### 数据集发布日期已确认",
+            "### Dataset release date confirmed ([publisher](https://example.org/source))"):
+        raw_heading = f"{title} [1]\n\n{known_report}\n\n> {date_pending} [1]"
+        fixed_heading = retain_publication_month(raw_heading, [no_day_record])
+        assert fixed_heading.startswith(("### Approved source", "### Source")) and f"\n\n{known_report}\n\n" in fixed_heading
+        assert fixed_heading.endswith(f"> {date_pending} [1]")
+        if "publisher]" in title:
+            assert "([publisher](https://example.org/source)) [1]" in fixed_heading
+    confirmed_report = f"### Report publication date confirmed [1]\n\n{known_report}\n\n> {date_pending} [1]"
+    assert retain_publication_month(confirmed_report, [no_day_record]) == confirmed_report
+    uncertainty_heading = "### Dataset release date unconfirmed [1]"
+    question_heading = "### Has the dataset release date been confirmed? [1]"
+    for safe_title in (uncertainty_heading, question_heading, "### Release date for the dataset [1]"):
+        safe_answer = f"{safe_title}\n\n> {date_pending} [1]"
+        assert retain_publication_month(safe_answer, [no_day_record]) == safe_answer
+    paraphrase = f"### Dataset release date has been confirmed\n\nThe release date is still unknown. [1]"
+    assert retain_publication_month(paraphrase, [no_day_record]) == (
+        "### Release date\n\nThe release date is still unknown. [1]")
+    title_date = "### Confirmed assessment publication date [1]\n\nJuly 2026. [1]"
+    assert retain_publication_month(title_date, [record]) == title_date
+    date_of_other = title_date.replace("assessment publication date", "dataset release date")
+    assert "Confirmed dataset release date" not in retain_publication_month(date_of_other, [record])
+    no_confirmed_day = title_date.replace("July 2026", "July 15, 2026")
+    assert "July 15, 2026" not in retain_publication_month(no_confirmed_day, [record])
+    raw = "\n\n".join([claim] * 5)
+    rendered = retain_publication_month(raw, [record])
+    assert rendered.count(summary) == 1
+    assert f"> {summary} [1]" in rendered
+    assert len(rendered) <= len(raw)
+    assert not list(cited_publication_dates(rendered, sources))
+
+
+def test_monthly_source_does_not_replace_another_record_s_approved_day():
+    from agentic_wiki.article_citations import cited_publication_dates, publication_source, retain_publication_month
+
+    month = {"index": 1, "title": "Coastal financing assessment", "canonical_url": "https://example.org/assessment",
+        "published_candidate_sha256": "a" * 64, "content_date": "2026-07",
+        "content_date_basis": "publication_date", "content_date_precision": "month"}
+    day = {"index": 2, "title": "Municipal Insurance Overview", "canonical_url": "https://example.org/overview",
+        "published_candidate_sha256": "b" * 64, "content_date": "2026-07-13",
+        "content_date_basis": "publication_date", "content_date_precision": "day"}
+    records = {"1": publication_source(month), "2": publication_source(day)}
+    answer = "The Coastal financing assessment was published in July 2026 [1]. Municipal Insurance Overview was released on July 13, 2026 [2]."
+
+    claims = list(cited_publication_dates(answer, records))
+    assert [(claim.subject, claim.bound, claim.date) for claim in claims] == [
+        ("current", ("1",), "2026-07"), ("current", ("2",), "2026-07-13")]
+    assert retain_publication_month(answer, [month, day]) == answer
+    assert "July 13, 2026" not in retain_publication_month(answer.replace("[2]", "[1]"), [month, day])
 
 
 def test_actual_api_body_compared_independently_from_stored_display(tmp_path, monkeypatch):
@@ -544,6 +1844,9 @@ def test_month_literal_precision_and_midpoint_are_part_of_acceptance(tmp_path):
     assert facts["publication_date"] == "2026-09-15" and facts["content_date_precision"] == "month"
     assert facts["publication_date_evidence"]["text"] == "Sep 2026"
     observed = _observation(target)
+    assert acceptance.check_surface(target, "display_api", _capture(tmp_path, observed))["status"] == "fail"
+    from climate_registry.wiki import public_http_article_dates
+    observed["records"][0]["payload"] = public_http_article_dates(observed["records"][0]["payload"])
     assert acceptance.check_surface(target, "display_api", _capture(tmp_path, observed))["status"] == "fixture_match"
     observed["records"][0]["payload"]["content_date_precision"] = "day"
     assert acceptance.check_surface(target, "display_api", _capture(tmp_path, observed))["status"] == "fail"
@@ -717,7 +2020,8 @@ def test_unknown_pdf_or_dates_hit_identity_requires_unique_observed_page_and_can
     assert result["status"] == "unverified", result
     assert "retrieved_identity_unverified" in {gap["code"] for gap in result["gaps"]}
     hit["candidate_sha256"] = sha
-    assert acceptance.check_surface(target, "rag", _capture(tmp_path, observed))["status"] == "fixture_match"
+    result = acceptance.check_surface(target, "rag", _capture(tmp_path, observed))
+    assert result["status"] == ("fixture_match" if kind == "pdf_article" else "unverified"), result
     hit["candidate_sha256"] = "0" * 64
     assert acceptance.check_surface(target, "rag", _capture(tmp_path, observed))["status"] == "fail"
 
@@ -1137,7 +2441,6 @@ def test_round4_dates_require_actual_interval_and_deadline(tmp_path, source, sur
     hit, citation = query["hits"][0], query["citations"][0]
     name = facts["name"]
     for item in (hit, citation):
-        item["excerpt"] = target["pages"]["registry-meetings.md"]
         item["date_metadata"].update({field: facts[field] for field in ("start_date", "end_date", "deadline_date", "date_precision", "deadline_type")})
     query["answer"] = f"{name}. Start date: 2027-06-10. End date: 2027-06-12. Deadline: 2027-05-01. Deadline type: registration. Date precision: day."
     if facts.get("summary"): query["answer"] += " " + facts["summary"]
@@ -1145,7 +2448,7 @@ def test_round4_dates_require_actual_interval_and_deadline(tmp_path, source, sur
         query["answer"] = f"{name} runs from June 10 to June 12, 2027. Registration closes May 1, 2027."
         if change == "text_only":
             for item in (hit, citation): item["date_metadata"] = {}
-            if source == "pdf": expected = "unverified"  # The current PDF page does not render its approved deadline.
+            assert all("Registration deadline: 2027-05-01" in item["excerpt"] for item in (hit, citation))
     elif change == "name_only":
         for item in (hit, citation): item.update(excerpt=name, date_metadata={})
         query["answer"] = name
@@ -1181,7 +2484,6 @@ def test_round4_event_month_literal_is_not_a_source_stated_midpoint(tmp_path, so
     observed = _observation(target)
     query = observed["queries"][0]
     for item in (query["hits"][0], query["citations"][0]):
-        item["excerpt"] = target["pages"]["registry-meetings.md"]
         item["date_metadata"].update({field: facts[field] for field in ("start_date", "end_date", "deadline_date", "date_precision", "deadline_type")})
         if midpoint: item["date_metadata"].update(start_date="2027-06-15", date_precision="day")
     query["answer"] = f"{facts['name']} takes place in June 2027. Registration closes May 1, 2027."
@@ -1467,6 +2769,22 @@ def test_round8_real_kb_offline_brief_credits_only_its_current_source_claim(tmp_
     result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed))
     assert result["status"] == ("fixture_match" if mode in {"native", "unframed"} else "fail"), result
     if mode in {"native", "unframed"}: assert result["content_coverage"][0]["answered"] == ["current_content"]
+
+
+def test_native_article_brief_exempts_only_the_identical_approved_preview(tmp_path, monkeypatch):
+    target, observed = _round8_real_offline_observation(tmp_path, monkeypatch, raw_source=True)
+    query, = observed["queries"]
+    answer = query["answer"]
+    source = next(citation for citation in query["citations"] if citation["document_id"].endswith("/article-good.md"))
+    assert acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="verified-brief"))["status"] == "fixture_match"
+
+    query["answer"] = answer + f"\n\nThe report was revised on December 1, 2027. [{source['index']}]"
+    result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="appended-claim"))
+    assert any(gap["code"] == "chat_publication_date_subject_unverified" for gap in result["gaps"]), result
+
+    query["answer"] = answer.replace("(wiki) article-good:", "(wiki) article-good: Last revised on December 1, 2027.")
+    result = acceptance.check_surface(target, "chat", _capture(tmp_path, observed, name="altered-brief"))
+    assert result["status"] != "fixture_match", result
 
 
 def test_round8_real_updated_brief_credits_visible_summary_without_inventing_truncated_note(tmp_path, monkeypatch):

@@ -34,7 +34,7 @@ def main():
                 or result.get("parsed") != {"action": "block", "message": "climate acquisition guard probe"}):
             raise ValueError("budget hook probe did not complete successfully")
         from climate_monitor.request_budget import (
-            candidate_handle_protocol, provider_native_unbounded_search,
+            candidate_handle_protocol, exact_article_url, provider_native_unbounded_search,
         )
         IDENTITY_PLUGIN = "climate-frozen-identity"
         from hermes_cli.plugins import discover_plugins, get_plugin_manager
@@ -73,6 +73,13 @@ def main():
                     raise ValueError(
                         "attempt candidate tools were not registered exactly"
                     )
+        if exact_article_url(binding):
+            from model_tools import get_tool_definitions
+            definitions = get_tool_definitions(
+                enabled_toolsets=["search"], quiet_mode=True, skip_tool_search_assembly=True,
+            )
+            if {row.get("function", {}).get("name") for row in definitions} != {"web_search"}:
+                raise ValueError("exact article task requires the native search-only toolset")
         print("climate acquisition hooks verified")
         return 0
     try:

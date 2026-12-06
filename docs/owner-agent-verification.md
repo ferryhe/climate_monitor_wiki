@@ -72,6 +72,60 @@ Each observation has:
   whose values differ from, or are absent in, `public_fields`. No excluded raw
   prose, classification, relevance, venue, timezone, or deadline fills the scope.
 
+For a native meeting whose official announcement uses different wording for
+`meeting` and `scheduled`, an observation can include `schedule_review` with
+`basis: same_event_published_schedule` and a nonempty `reason`. It must keep the
+exact retained source body and URL, primary event title, day, clock, and any
+timezone explicitly given in that slot. The capture must still include the
+venue in its schedule context. A public venue must match that source. If
+official sources disagree on the original venue, mark `original_comparisons.location`
+as `conflict`, list `location` in `excluded_fields`, and omit it from both
+`public_fields` and `field_evidence`. If supplied, the original date wording
+must quote the day in the same slot. Both normalized values need a
+verbatim statement and the same primary record context in `field_evidence`.
+An official announcement can also establish a scheduled meeting on an explicit
+calendar day with no separate clock or timezone for that activity. Its exact
+name, day, and scheduled action must appear together in the retained
+announcement. The venue must match the native event and the source context.
+Leave the clock, timezone, participation link, and deadline unset in this
+date-only scope. A parent agenda or another activity cannot supply those
+details. Any conflicting or unresolved schedule update for that activity,
+including a date or venue stated in a heading, must be resolved before approval.
+A notice that names the activity still needs resolution when it is quoted or
+its subject cannot be confirmed. A separate activity may name the proposed
+event as a time or scope reference without changing its schedule. To scope
+later updates, a short title must be declared uniquely in the parent heading's
+overview alongside the full activity name and dated announcement. Conflicting
+declarations require review. Use visible heading text when a title is formatted
+or linked. A separately titled sub-event in the retained programme has its own
+scope, including when punctuation joins its title to the parent activity.
+A shared statement can still apply to both the parent and a sub-event when it
+names them as separate subjects. Check every member of a comma- or
+conjunction-separated list. A time or scope reference can cover several list
+items under the same activity and predicate. A closed parenthetical reference
+list has its own boundary. A later subject or a predicate inside the parentheses
+requires its own evidence check.
+The programme's direct headings support session names. For timed agendas, use
+the timed section and the item immediately following its last clock row so
+surrounding page sections do not supply activity names.
+The full name remains required for the initial
+date evidence. A proposed organizer must match the native record and
+the source must explicitly identify that party as organizing the same event.
+Ingest stages both forms as unchecked.
+The literal evidence path stays available for meetings that quote both terms.
+
+The independent review template lists `schedule_reviews` for the exact source
+attempts that need this judgment. The reviewer reads the full frozen body and
+records `same_event: confirmed` and `schedule_supported: confirmed` with a reason
+only when the statement concerns the actual event and its official schedule
+still supports every proposed field. For a timed proposal with a withheld venue,
+record the conflict in the review reason and confirm the remaining published
+schedule fields. A cancellation or later change affecting
+that event, an announcement of a different event, or unresolved meaning keeps
+the candidate unpublished. Notices for other events must be checked in their
+own context. A generic final review or a legacy acceptance cannot publish a
+schedule proposal.
+
 Example field evidence:
 
 ```json
@@ -86,6 +140,28 @@ An unavailable/unsupported observation has empty `public_fields` and
 A complete corrected public scope can be verified while the original remains
 partial/conflicting. This does not label the unsupported original as verified.
 
+### Official report Overview PDF
+
+A `pdf_article` v2 check may take its title, summary and editorial evidence from a separately listed
+official Overview. The plan retains the report directory as its original URL. Provide
+`source_identity.kind: "official_report_overview"`, the shared `report_number`,
+the same-job `directory_handoff` and `directory_text`, the separate `attachment_handoff`,
+and the exact `extraction_tool` and `pypdf_version`. The directory must name the full report and
+Overview under the same document number with distinct publisher URLs. The report title must match
+the original PDF title or title link. An original link whose label is only the directory URL needs
+the matching title reference from the same PDF passage in the same check.
+The Overview PDF must carry that number and identify itself in its front matter. The new v2 summary labels its scope as
+“official Overview” and supplies its literal `field_evidence.summary.supporting_passages` as
+`{"page": <PDF file page>, "excerpt": "<text>"}` entries.
+
+Pass `--overview-runtime /path/to/local/runtime` to `prepare-owner` and `ingest-owner-check`.
+These commands re-open both original caller-owned Jobs with the existing 8 MiB limit
+and verify the directory derivation and the local PDF extraction. Keep that archive locally.
+Each exact-source O3 `overview_reviews` entry must confirm `same_work` and
+`overview_scope_supported`, with a reason from an independent reviewer. O4 and public
+reads use the frozen proof. They do not need the source archive. Dates use the separate typed
+publication date workflow against the directory. The public checked URL points to the Overview.
+
 ## Ingest, inspect the new candidate, then independently approve
 
 The same commands accept one object or a JSON list of up to 100 objects. Use a
@@ -94,6 +170,15 @@ with one intake-writer lock, one Registry transaction, and one backup per phase.
 Canonical identities must be unique in an ingest batch. Dry runs make no backup
 or business write. Results return the exact `backup_path`; retain/verify it using
 the existing operational backup policy. Use the real intake queue directory.
+
+For an apply bound to a reviewed SQLite file, pass
+`--expected-database-sha256 SHA` with the file's lowercase SHA-256. Ingest
+rejects a mismatch or SQLite sidecar files before opening its write transaction.
+The native receipt includes `committed_database_sha256`, measured after commit
+and connection close while both writer locks are still held. If ingest reports
+that the transaction may have committed, or the process is interrupted without
+a receipt, inspect the exact owner runs, attempts and latest candidates before
+retrying.
 
 ```sh
 python -m climate_registry ingest-owner-check --database /data/registry.sqlite3 --queue-dir /data/intake --input checks.json

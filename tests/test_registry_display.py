@@ -85,6 +85,53 @@ def test_display_web_routes_do_no_source_work_and_sql_page(tmp_path, monkeypatch
     assert not any("snapshot_json" in sql for sql in statements)
 
 
+def test_previous_display_format_serves_scoped_pdf_and_calendar_until_refresh(tmp_path, monkeypatch):
+    import api_server
+    from climate_registry.acceptance import observe_local_display
+    from climate_registry.publication import public_revision
+    from test_owner_checks import _manifest
+    from test_owner_pdf_collection_date import _database as pdf_database, _publish_pdf_date_packet, _seed_paired_sources
+    from test_owner_publication_dates import _date_manifest
+    from test_verified_publication import DOC, _pdf_pair
+
+    database = pdf_database(tmp_path)
+    identity, _, _ = _seed_paired_sources(database, tmp_path, same_url=True, same_passage=True)
+    _publish_pdf_date_packet(database, tmp_path, _date_manifest(database, source="pdf", date="2026-10-02"))
+    _pdf_pair(database)
+    fields = {"name": "IAIS Annual Conference 2027", "date_precision": "day", "start_date": "2027-06-10", "end_date": "2027-06-12"}
+    _publish_pdf_date_packet(database, tmp_path, _manifest(database, kind="pdf_meeting", identity="target",
+        occurrence="target-occ", fields=fields, body="IAIS Annual Conference 2027 runs 10–12 June 2027."))
+
+    monkeypatch.setenv("CLIMATE_REGISTRY_DB", str(database))
+    client = TestClient(api_server.app)
+    urls = [f"pdf-intake/articles/{identity}", f"pdf-intake/reports/{DOC}?page=1&page_size=5",
+        "pdf-intake/calendar?query=IAIS", "meetings?base_date=2026-12-03&query=IAIS"]
+
+    def read_all():
+        responses = [client.get("/api/registry/" + url) for url in urls]
+        assert all(response.status_code == 200 for response in responses), [response.text for response in responses]
+        return [response.json() for response in responses]
+
+    current = read_all()
+    assert current[0]["publication_date"] == "2026-10-02"
+    assert current[1]["calendar_items"][0]["occurrence_id"] == "target-occ"
+    assert all(value["items"] for value in current[2:])
+    original_revision = public_revision(database)
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE display_state SET format_version=7, metadata=json_remove(metadata, '$.scoped_pdf_report_dates', '$.scoped_pdf_appearance_dates')")
+        # These search columns use the earlier calendar contract.
+        db.execute("UPDATE display_pdf_calendar SET search='previous materialized search'")
+        db.execute("UPDATE display_meetings SET search='previous materialized search'")
+        assert observe_local_display(db)["status"] == "unverified"
+    assert read_all() == current
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT format_version FROM display_state").fetchone()[0] == 7
+        assert refresh_display(db)
+        assert not refresh_display(db)
+        assert observe_local_display(db)["status"] == "observed"
+    assert public_revision(database) == original_revision and read_all() == current
+
+
 def test_dirty_generation_fails_closed_pending_staging_keeps_old_publication_and_rollback(tmp_path, monkeypatch):
     import api_server
     database = _database(tmp_path, version=24)

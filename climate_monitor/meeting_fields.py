@@ -9,6 +9,12 @@ MEETING_FIELDS = (
     "start_date", "end_date", "raw_time_text", "event_timezone", "location",
     "online_url", "deadline_type", "deadline_date", "relevance_reason", "source_urls",
 )
+PDF_REPORT_CALENDAR_FIELDS = frozenset(MEETING_FIELDS) | {
+    "kind", "relevance", "metadata_only", "verified_primary_display", "verified_primary_reference",
+    "checked_source_url", "original_source_url", "page", "source_filename", "source_document_sha256",
+    "occurrence_id", "event_id", "canonical_pdf_event_id", "verification_status", "access_status",
+    "collection_status", "owner_agent_verification", "publisher", "deadline_derivation",
+}
 TIMEZONE_TEXT = re.compile(
     r"\b(?:[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+|"
     r"(?:UTC|GMT)(?:[+-]\d{1,2}(?::\d{2})?)?|ET|CET|CEST|EST|EDT|PST|PDT|BST|JST)\b"
@@ -16,6 +22,24 @@ TIMEZONE_TEXT = re.compile(
 TIME_TEXT = re.compile(
     r"\b\d{1,2}:\d{2}(?:\s*(?:AM|PM)\b)?(?:\s*[-–—]\s*\d{1,2}:\d{2}(?:\s*(?:AM|PM)\b)?)?", re.I
 )
+
+
+def key_date_label(item: dict[str, Any]) -> str | None:
+    if item.get("event_type") == "effective_date":
+        return "Effective date"
+    if item.get("event_type") == "planned_report_availability":
+        return "Planned report availability"
+    if item.get("event_type") == "deadline" and item.get("deadline_type") == "submission":
+        return "Derived submission deadline" if item.get("deadline_derivation") else "Submission deadline"
+    if item.get("event_type") == "deadline" and item.get("deadline_type") == "nomination":
+        return "Expert nomination deadline"
+    return None
+
+
+def deadline_derivation_text(item: dict[str, Any]) -> str | None:
+    if basis := item.get("deadline_derivation"):
+        return f"{basis['weeks_before']} weeks before the verified session opening on {basis['anchor_date']}"
+    return None
 
 
 def pdf_meeting_fields(item: dict[str, Any]) -> dict[str, Any]:
@@ -135,6 +159,8 @@ def merge_meeting_observations(records: list[dict[str, Any]]) -> list[dict[str, 
         for field in MEETING_FIELDS:
             if field not in {"source_urls", "relevance_reason"} and not existing.get(field):
                 existing[field] = item.get(field)
+                if item.get(field) and item.get("record_reference") != existing.get("record_reference"):
+                    existing.pop("record_reference", None)
         existing["source_urls"] = list(dict.fromkeys(existing.get("source_urls", []) + item.get("source_urls", [])))
         observations = existing.get("pdf_observations", []) + item.get("pdf_observations", [])
         if observations:
@@ -142,5 +168,7 @@ def merge_meeting_observations(records: list[dict[str, Any]]) -> list[dict[str, 
             existing["source_kind"] = "pdf"
             if not existing.get("raw_date"):
                 existing["raw_date"] = observations[0].get("raw_date")
+                if existing["raw_date"] and observations[0].get("record_reference") != existing.get("record_reference"):
+                    existing.pop("record_reference", None)
             existing.setdefault("relevance", observations[0].get("relevance_reason"))
     return list(merged.values())

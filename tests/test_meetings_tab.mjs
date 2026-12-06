@@ -54,11 +54,15 @@ const context = vm.createContext({ state, els, URL, URLSearchParams,
   },
 });
 for (const name of ['clearRegistryPageCache', 'registryPageFetch', 'prefetchRegistryPage', 'closeNavigation', 'setWorkspaceView',
-  'safeSourceUrl', 'reviewedCheckedSourceUrl', 'reviewedSourceRoles', 'meetingDateGroup', 'meetingInstitution', 'registryDateEndBound', 'loadRegistryMeetings', 'loadRegistryArticles']) {
+  'safeSourceUrl', 'reviewedCheckedSourceUrl', 'reviewedSourceRoles', 'meetingDateGroup', 'meetingKeyDateLabel', 'meetingDerivedDeadline', 'meetingInstitution', 'registryDateEndBound', 'loadRegistryMeetings', 'loadRegistryArticles']) {
   const fn = source.match(new RegExp(`(?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`))?.[0];
   assert.ok(fn, name);
   vm.runInContext(fn, context);
 }
+const derivedDeadline = { event_type: 'deadline', deadline_type: 'submission', deadline_date: '2027-10-11',
+  deadline_derivation: { anchor_date: '2027-11-08', weeks_before: 4 } };
+assert.equal(context.meetingKeyDateLabel(derivedDeadline), 'Derived submission deadline');
+assert.equal(context.meetingDerivedDeadline(derivedDeadline), '2027-10-11 (4 weeks before the scheduled opening on 2027-11-08)');
 context.setWorkspaceView('meetingsView');
 await new Promise((resolve) => setImmediate(resolve));
 assert.equal(state.registry.meetingPage, 1);
@@ -118,6 +122,12 @@ els.registryMeetingSearch.value = 'COP31';
 els.registryMeetingVerification.value = 'unchecked';
 await context.loadRegistryMeetings();
 assert.match(calls.at(-1), /query=COP31&base_date=1900-01-01&verification_status=unchecked$/);
+els.registryMeetingVerification.value = '';
+await context.loadRegistryMeetings({ focusId: 'approved-calendar-event', focusName: 'Conference of the Parties '.repeat(12) });
+const directMeeting = new URL(calls.at(-1), 'https://example.org');
+assert.equal(directMeeting.searchParams.get('query'), null);
+assert.equal(directMeeting.searchParams.get('base_date'), '1900-01-01');
+assert.equal(directMeeting.searchParams.get('include_unknown'), 'true');
 
 const input = (value = '') => ({ value, listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; } });
 const form = input();
@@ -254,6 +264,19 @@ assert.equal(meetingValues.filter(value => value === 'Past').length, 2,
   'completed month- and year-precision dates are labeled Past');
 assert.equal(meetingValues.filter(value => value === 'scheduled').length, 1,
   'a future month-precision event remains scheduled');
+context.registryFetch = async () => ({ items: [
+  { event_id: 'effective', name: 'Disclosure amendments', event_type: 'effective_date', start_date: '2027-01-01',
+    raw_date: 'Effective for annual periods beginning on or after 1 January 2027.', date_precision: 'day' },
+  { event_id: 'submission', name: 'Adaptation indicator metadata', event_type: 'deadline', deadline_type: 'submission',
+    deadline_date: '2027-03-30', raw_date: 'Submit metadata by 30 March 2027.', date_precision: 'day' },
+], pagination: { total: 2, pages: 1 }, base_date: '2026-10-04', verification_counts: {} });
+els.registryMeetingSearch.value = '';
+await context.loadRegistryMeetings();
+const dateLabels = [];
+const collectLabels = node => { if (node.tag === 'dt') dateLabels.push(node.textContent); (node.children || []).forEach(collectLabels); };
+collectLabels(els.registryMeetings);
+assert.deepEqual(dateLabels, ['Effective date', 'Submission deadline']);
+assert.equal(els.registryMeetingTitle.textContent, 'Upcoming dates');
 const rangeRequests = [];
 const rangeNotices = [];
 context.registryFetch = async url => {

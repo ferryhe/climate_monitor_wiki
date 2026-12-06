@@ -10,9 +10,10 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .list_projection import RegistryListProjection
-from .read_api import RegistryReader, RegistryContractError, RegistryNotFoundError, RegistryQueryError, _pagination, validate_page, validate_report_date, validate_article_id, filter_pdf_articles, _pdf_article_search_text
+from .read_api import RegistryReader, RegistryContractError, RegistryNotFoundError, RegistryQueryError, _pagination, validate_page, validate_report_date, validate_article_id, filter_pdf_articles, _pdf_article_search_text, _pdf_calendar_search_text, _pdf_calendar_sort_key, _meeting_search_text
 
-FORMAT_VERSION = 7
+FORMAT_VERSION = 8
+PREVIOUS_FORMAT_VERSION = 7
 
 
 def _json(value):
@@ -82,7 +83,12 @@ def refresh_display(connection, *, force=False, output_dir=None):
     taxonomy = load_article_taxonomy()
     state = connection.execute("SELECT generation,dirty,ready,format_version,policy,taxonomy_sha256,metadata FROM display_state WHERE singleton=1").fetchone()
     schema_cookie = connection.execute("PRAGMA schema_version").fetchone()[0]
-    if not force and state and not state[1] and state[2] and tuple(state[3:6]) == (FORMAT_VERSION, PUBLICATION_POLICY, taxonomy.sha256) and json.loads(state[6]).get("schema_cookie") == schema_cookie:
+    previous_metadata = json.loads(state[6]) if state else {}
+    if (not force and state and not state[1] and state[2]
+            and tuple(state[3:6]) == (FORMAT_VERSION, PUBLICATION_POLICY, taxonomy.sha256)
+            and previous_metadata.get("schema_cookie") == schema_cookie
+            and previous_metadata.get("scoped_pdf_report_dates") is True
+            and previous_metadata.get("scoped_pdf_appearance_dates") is True):
         return False
     from .schema import DISPLAY_TABLE_COLUMNS
     from .publication import _public_dto, _pdf_dto, _calendar_dto, _merge_pdf_article_payloads
@@ -129,10 +135,9 @@ def refresh_display(connection, *, force=False, output_dir=None):
                     (item["article_id"], item["article_id"], item.get("last_seen") or "", item.get("source"), search,
                         item["article_id"] in standalone, _json(card)))
             for item in reader.pdf_calendar_items_all():
-                search = " ".join((item.get("name") or "", item.get("kind") or "", item.get("raw_date") or "",
-                    item.get("summary") or "", " ".join(item.get("source_urls") or []))).casefold()
-                connection.execute("INSERT INTO display_pdf_calendar VALUES(?,?,?,?,?,?)", (item["occurrence_id"],
-                    item.get("start_date") or "9999", item.get("name") or "", str(item.get("kind") or "").casefold(), search, _json(_calendar_dto(item))))
+                start, name, occurrence = _pdf_calendar_sort_key(item)
+                connection.execute("INSERT INTO display_pdf_calendar VALUES(?,?,?,?,?,?)", (occurrence,
+                    start, name, str(item.get("kind") or "").casefold(), _pdf_calendar_search_text(item), _json(_calendar_dto(item))))
             candidates = reader._public_candidates("article", "pdf_article", "meeting", "pdf_meeting")
             pdf_ids = {row[0] for row in connection.execute("SELECT article_id FROM pdf_intake_articles")}
             for kind, identity in candidates:
@@ -180,10 +185,12 @@ def refresh_display(connection, *, force=False, output_dir=None):
                         (boundary, unknown, _json({"verification_counts": counts, "coverage": coverage})))
                     connection.executemany("INSERT INTO display_meetings VALUES(?,?,?,?,?,?)", (
                         (boundary, unknown, position, item.get("verification_status"),
-                            " ".join(str(item.get(key) or "") for key in ("name", "organizer", "relevance_reason", "raw_date")).casefold(),
+                            _meeting_search_text(item),
                             _json(_calendar_dto(item))) for position, item in enumerate(items)))
                     reader._direct_meeting_collection_cache.clear()
                     reader._meeting_records_cache.clear()
+            metadata["scoped_pdf_report_dates"] = True
+            metadata["scoped_pdf_appearance_dates"] = True
             connection.execute("UPDATE display_state SET generation=?,format_version=?,policy=?,taxonomy_sha256=?,ready=1,dirty=0,metadata=? WHERE singleton=1",
                 ((state[0] if state else 0) + 1, FORMAT_VERSION, PUBLICATION_POLICY, taxonomy.sha256, _json(metadata)))
     finally:
@@ -194,21 +201,33 @@ def refresh_display(connection, *, force=False, output_dir=None):
 
 
 class DisplayReader(RegistryListProjection):
-    def __init__(self, connection):
+    def __init__(self, connection, *, require_current=False):
         from .verification import PUBLICATION_POLICY
         self.connection = connection
         self.prefix = "display_"
         row = connection.execute("SELECT generation,format_version,policy,ready,dirty,metadata FROM display_state WHERE singleton=1").fetchone()
-        if row is None or row[1] != FORMAT_VERSION or row[2] != PUBLICATION_POLICY or not row[3] or row[4]:
+        older_format = row is not None and row[1] == PREVIOUS_FORMAT_VERSION and not require_current
+        if (row is None or (row[1] != FORMAT_VERSION and not older_format)
+                or row[2] != PUBLICATION_POLICY or not row[3] or row[4]):
             raise RegistryContractError("published display generation is unavailable; run migrate-publication --apply")
         metadata = json.loads(row[5])
         if metadata.get("schema_cookie") != connection.execute("PRAGMA schema_version").fetchone()[0]:
             raise RegistryContractError("Registry schema differs from its published display generation")
         self.article_aliases = metadata.get("article_aliases", {})
+        self._older_calendar_format = older_format
+        self.scoped_pdf_report_dates = not older_format and metadata.get("scoped_pdf_report_dates") is True
+        self.scoped_pdf_appearance_dates = metadata.get("scoped_pdf_appearance_dates") is True
         self.version = metadata["revision"]
         self.status_core, self.status_combined = metadata["status_core"], metadata["status_combined"]
         self.publisher_metadata = {key == "true": value for key, value in metadata["publisher_metadata"].items()}
         self.category_body = metadata["categories"].encode("utf-8")
+
+    @contextmanager
+    def _approved_source(self):
+        database = next(row[2] for row in self.connection.execute("PRAGMA database_list") if row[1] == "main")
+        reader = RegistryReader(database, repository_root=Path(__file__).resolve().parents[1])
+        with reader.public_snapshot(direct=True, source_connection=self.connection):
+            yield reader
 
     def article(self, identity, *, pdf=False):
         validate_article_id(identity)
@@ -218,7 +237,15 @@ class DisplayReader(RegistryListProjection):
             ("pdf_article" if pdf else "article", identity)).fetchone()
         if row is None:
             raise RegistryNotFoundError("article not found")
-        return json.loads(row[0])
+        article = json.loads(row[0])
+        if pdf and not self.scoped_pdf_appearance_dates:
+            from .publication import _pdf_dto
+
+            with self._approved_source() as reader:
+                article_with_scoped_dates = reader.pdf_article_appearances(article)
+            if article_with_scoped_dates is not article:
+                return _pdf_dto(article_with_scoped_dates)
+        return article
 
     def pdf_articles(self, *, page, page_size, query="", source="", report_date="", include_linked=False):
         validate_page(page, page_size)
@@ -246,6 +273,12 @@ class DisplayReader(RegistryListProjection):
         validate_page(page, page_size)
         if len(query) > 200 or len(kind) > 80:
             raise RegistryQueryError("filter is too long")
+        if self._older_calendar_format:
+            from .publication import _calendar_dto
+
+            with self._approved_source() as reader:
+                payload = reader.pdf_calendar_items(page=page, page_size=page_size, query=query, kind=kind)
+            return {**payload, "items": [_calendar_dto(item) for item in payload["items"]]}
         clause, params = "1=1", []
         if kind:
             clause += " AND instr(kind,?)>0"
@@ -265,6 +298,10 @@ class DisplayReader(RegistryListProjection):
             validate_report_date(identity)
         if page is not None:
             validate_page(page, page_size)
+        if pdf and not self.scoped_pdf_report_dates:
+            # Earlier display generations already discarded duplicate source occurrences.
+            with self._approved_source() as reader:
+                return reader.pdf_report(identity, page=page, page_size=page_size)
         kind = "pdf" if pdf else "registry"
         row = self.connection.execute("SELECT header,article_count,module_count,artifact FROM display_report_details WHERE kind=? AND identity=?", (kind, identity)).fetchone()
         if row is None:
@@ -296,15 +333,22 @@ class DisplayReader(RegistryListProjection):
         header["articles"] = articles
         if pdf:
             if page is not None:
-                from climate_monitor.meeting_fields import MEETING_FIELDS
-                fields = set(MEETING_FIELDS) | {"kind", "relevance", "metadata_only", "verified_primary_display", "verified_primary_reference", "checked_source_url", "original_source_url", "page", "source_filename", "source_document_sha256", "occurrence_id", "event_id", "canonical_pdf_event_id", "verification_status", "access_status", "collection_status", "owner_agent_verification", "publisher"}
-                calendars = [{key: value for key, value in item.items() if key in fields} for item in calendars]
+                from climate_monitor.meeting_fields import PDF_REPORT_CALENDAR_FIELDS
+                calendars = [{key: value for key, value in item.items() if key in PDF_REPORT_CALENDAR_FIELDS}
+                    for item in calendars]
             header["calendar_items"] = calendars
         return header
 
     def meetings(self, *, page, page_size, query="", verification_status="", base_date=None, include_unknown=False):
         validate_page(page, page_size)
         base_date = validate_report_date(base_date or datetime.now(timezone.utc).date().isoformat())
+        if self._older_calendar_format:
+            from .publication import _calendar_dto
+
+            with self._approved_source() as reader:
+                payload = reader.meetings(page=page, page_size=page_size, query=query, verification_status=verification_status,
+                    base_date=base_date, include_unknown=include_unknown)
+            return {**payload, "items": [_calendar_dto(item) for item in payload["items"]]}
         row = self.connection.execute("SELECT start_date,metadata FROM display_meeting_intervals WHERE start_date<=? AND include_unknown=? ORDER BY start_date DESC LIMIT 1", (base_date, include_unknown)).fetchone()
         if row is None:
             raise RegistryContractError("published meeting intervals are unavailable")

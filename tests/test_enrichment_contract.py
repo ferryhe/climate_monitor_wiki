@@ -373,12 +373,17 @@ def test_review_context_only_loads_pass_reviewed_candidate_scopes(tmp_path, monk
         scoped_reads = [sql for sql in statements if sql.startswith("SELECT candidate_sha256,snapshot_json FROM registry_candidates")]
         scoped_parent_reads = [sql for sql in statements if sql.startswith("SELECT snapshot_json FROM registry_candidates")]
         scoped_review_reads = [sql for sql in statements if sql.startswith("SELECT review_id,candidate_sha256,status,receipt_json FROM registry_reviews")]
+        statements.clear()
+        selected = review_context(db, bound_snapshots={reviewed_sha: snapshot})
+        selected_candidate_reads = [sql for sql in statements if "FROM registry_candidates" in sql]
         db.set_trace_callback(None)
 
     assert actual == expected
     with sqlite3.connect(database) as db:
         pass_ids = {row[0] for row in db.execute("SELECT DISTINCT candidate_sha256 FROM registry_reviews WHERE status='pass'")}
     assert scoped == {reviewed_sha: expected[reviewed_sha]}
+    assert selected == scoped
+    assert selected_candidate_reads and all(origin in sql for sql in selected_candidate_reads)
     assert len(default_reads) == len(pass_ids)
     assert all(any("candidate_sha256='" + sha + "'" in sql for sql in default_reads) for sha in pass_ids)
     assert len(scoped_reads) == 1 and "candidate_sha256='" + reviewed_sha + "'" in scoped_reads[0]

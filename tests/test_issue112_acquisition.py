@@ -103,6 +103,72 @@ def _batch(items, *, batch_id="batch-112", policy=None, searches=None,
     }
 
 
+
+def test_acquisition_restages_only_articles_in_its_batch(tmp_path):
+    from climate_registry.publication import public_revision, stage_entities
+
+    database = _database(tmp_path)
+    unrelated = _item("https://example.org/unrelated")
+    store_acquisition_batch(database, _batch([unrelated], batch_id="prior"))
+
+    def pointers(db):
+        return {(kind, identity): (latest, published, visible)
+                for kind, identity, latest, published, visible in db.execute(
+                    "SELECT entity_kind,entity_id,latest_candidate_sha256,"
+                    "published_candidate_sha256,is_visible FROM registry_publication")}
+
+    with sqlite3.connect(database) as db:
+        db.execute("""INSERT INTO climate_events (
+            event_id,record_version,name,event_type,status,date_precision,start_date,
+            needs_confirmation,source_count,created_at,updated_at
+        ) VALUES ('other-event',1,'Unrelated event','webinar','scheduled','day',
+            '2026-09-23',0,1,?,?)""", (NOW, NOW))
+        stage_entities(db, entities={("meeting", "other-event")})
+        before = pointers(db)
+        revision = public_revision(database, connection=db)
+        db.execute("UPDATE climate_events SET location='Updated venue' WHERE event_id='other-event'")
+
+    no_search = {"status": "no_search", "reason": "site-only"}
+    empty = _batch([], batch_id="empty", search_decision=no_search, searches=[])
+    first = _item("https://example.org/first", discovery_kind="site",
+                  discovery_ref="first", discovery_search_ref=None)
+    first["discovered_at"] = "2026-09-10T09:00:00Z"
+    failed = _item("https://example.org/retry", selected=False, status="failed",
+                   discovery_kind="site", discovery_ref="failed", discovery_search_ref=None,
+                   processing_status="failed", processing_error="temporary")
+    batch = _batch([first, failed], batch_id="scoped", search_decision=no_search,
+                   searches=[], completed=False)
+    store_acquisition_batch(database, empty)
+    with sqlite3.connect(database) as db:
+        assert pointers(db) == before
+
+    store_acquisition_batch(database, batch)
+    items = load_acquisition_batch(database, "scoped")["items"]
+    scoped = {("article", item["article_id"]) for item in items}
+    assert len(scoped) == 2 and {item["fetch_status"] for item in items} == {"success", "failed"}
+    with sqlite3.connect(database) as db:
+        initial = pointers(db)
+        assert {key: initial[key] for key in before} == before
+        assert set(initial) - set(before) == scoped
+        assert all(initial[key][1] is None for key in scoped)
+        assert db.execute("SELECT last_seen FROM sources WHERE hostname='example.org'").fetchone()[0] == first["discovered_at"]
+        assert public_revision(database, connection=db) == revision
+
+    retry = _item(failed["url"], discovery_kind="site", discovery_ref="retried", discovery_search_ref=None)
+    completed = {**batch, "items": [first, retry], "completed_at": NOW}
+    store_acquisition_batch(database, completed)
+    with sqlite3.connect(database) as db:
+        reconciled = pointers(db)
+        assert {key: reconciled[key] for key in before} == before
+        assert {key for key in scoped if reconciled[key] != initial[key]} == {
+            ("article", next(item["article_id"] for item in items if item["fetch_status"] == "failed"))}
+        assert public_revision(database, connection=db) == revision
+
+    assert store_acquisition_batch(database, completed)["new_content_version_count"] == 0
+    with sqlite3.connect(database) as db:
+        assert pointers(db) == reconciled
+
+
 def test_date_policy_default_recent_custom_boundaries_and_unknown():
     unlimited = PublicationDatePolicy.resolve(None, anchor_date=date(2026, 9, 10), frozen_at=NOW)
     assert unlimited.mode == "unlimited" and unlimited.search_time_filter is None

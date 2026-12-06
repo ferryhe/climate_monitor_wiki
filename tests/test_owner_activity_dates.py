@@ -456,6 +456,9 @@ def test_activity_only_cannot_mix_date_or_editorial_scopes(tmp_path):
 
 
 @pytest.mark.parametrize(("literal", "start", "end", "precision"), [
+    ("18.01.2027 - 22.01.2027", "2027-01-18", "2027-01-22", "day"),
+    ("20 April to Friday, 23 April 2027", "2027-04-20", "2027-04-23", "day"),
+    ("May 19th to 21st 2027", "2027-05-19", "2027-05-21", "day"),
     ("21–24 October 2026", "2026-10-21", "2026-10-24", "day"),
     ("October 2026", "2026-10", "2026-10", "month"),
     ("2026", "2026", "2026", "year"),

@@ -401,6 +401,43 @@ def _strip_markdown(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _approved_pdf_observation_summary(markdown: str) -> str:
+    """Read the summary paragraph from a single approved PDF observation page."""
+    parts = markdown.strip().split("\n\n")
+    if (len(parts) < 4 or not parts[0].startswith("# ")
+            or not re.fullmatch(r"## PDF report observation: pdf-article-occurrence-[A-Za-z0-9_-]+", parts[1])
+            or "\n## " in markdown[markdown.find(parts[1]) + len(parts[1]):]
+            or not any(part.startswith(("Approved reviewed summary.\n",
+                "Owner-agent source-supported public summary; independently reviewed. ")) for part in parts[3:])):
+        return ""
+    return _strip_markdown(parts[2])
+
+
+def _approved_registry_article_summary(markdown: str) -> str:
+    """Read the generated current summary section from a public Registry article page."""
+    for section in ("Article semantic summary", "Registry article-version summary"):
+        matches = re.findall(rf"(?ms)^## {section}\n\n((?:(?!^## ).)+?)\n\n^Provenance: [^\n]+", markdown)
+        if len(matches) == 1:
+            return _strip_markdown(matches[0])
+    return ""
+
+
+def _approved_monthly_pdf_quote(chunk, index, budget):
+    from .article_citations import approved_pdf_publication_month
+
+    month = approved_pdf_publication_month(chunk.date_metadata, chunk.path)
+    if not month:
+        return None
+    summary = _approved_pdf_observation_summary(chunk.markdown)
+    visible_date = f"Published in {month}. [{index}]"
+    quote = f"> {summary} [{index}]" if summary else ""
+    if quote and len(quote) <= budget:
+        dated_quote = f"{visible_date}\n\n{quote}"
+        return dated_quote if len(dated_quote) <= budget else quote
+    pointer = f"{visible_date} See the cited source for the full approved summary."
+    return pointer if len(pointer) <= budget else visible_date
+
+
 def _tokens(text: str) -> list[str]:
     values: list[str] = []
     for match in TOKEN_RE.finditer(text.lower()):
@@ -769,6 +806,7 @@ class WikiDocument:
     words: int
     corpus: CorpusType
     date_metadata: dict[str, Any] = field(default_factory=dict)
+    layers: list[WikiDocument] = field(default_factory=list)
 
 
 def _catalog_date(value: str) -> date | None:
@@ -852,6 +890,8 @@ def _local_wiki_markdown_links(markdown: str) -> list[str]:
 
 
 def _document_catalog_presentation(doc: WikiDocument) -> dict[str, str | None]:
+    if doc.layers:
+        return _document_catalog_presentation(doc.layers[-1])
     display_title = _document_display_title(doc)
     candidates: list[tuple[date, int, str, str]] = []
     # shortcut: accept explicit year/month/day and ISO quarter precision only.
@@ -908,12 +948,12 @@ def _document_catalog_presentation(doc: WikiDocument) -> dict[str, str | None]:
     content_metadata = {}
     authoritative_unknown = False
     explicit = re.search(r"(?m)^Content date metadata: (\{[^\n]+\})$", doc.markdown)
-    if explicit and doc.type != "daily":
+    if (explicit or doc.date_metadata) and doc.type != "daily":
         try:
-            content_metadata = json.loads(explicit[1])
+            content_metadata = json.loads(explicit[1]) if explicit else dict(doc.date_metadata)
             parsed = _catalog_date(content_metadata.get("content_date") or "")
             is_registry_article = doc.type == "article" or (doc.corpus == "wiki"
-                and Path(doc.path).name.startswith(("article-", "pdf-article-")))
+                and Path(doc.path).name.startswith(("article-", "pdf-article-", "registry-source-observation-")))
             authoritative_unknown = (is_registry_article and "content_date" in content_metadata
                 and content_metadata["content_date"] is None and content_metadata.get("content_date_basis") == "unknown")
             if authoritative_unknown:
@@ -950,6 +990,7 @@ class WikiChunk:
     tokens: list[str] = field(default_factory=list)
     urls: list[str] = field(default_factory=list)
     date_metadata: dict[str, Any] = field(default_factory=dict)
+    layer_index: int | None = None
 
 
 @dataclass
@@ -959,9 +1000,19 @@ class SearchHit:
     reason: str
     ranked: bool = True
 
+    def preview(self, limit: int) -> str:
+        if self.chunk.date_metadata.get("entity_kind") in {"meeting", "pdf_meeting"}:
+            # The Dates title has its own label. Use the preview for the source facts.
+            body = self.chunk.markdown.partition("\n")[2]
+            return _evidence_excerpt(_strip_markdown(body), limit, citation_text=body)
+        return _evidence_excerpt(self.chunk.text, limit, citation_text=self.chunk.markdown)
+
     def to_source(self, index: int, base_url: str = "") -> dict[str, Any]:
         url = f"{base_url}/{self.chunk.path}" if base_url else self.chunk.path
-        return {
+        metadata = self.chunk.date_metadata
+        event = metadata.get("entity_kind") in {"meeting", "pdf_meeting"}
+        from climate_registry.wiki import public_article_dates
+        return public_article_dates({
             "index": index,
             "evidence_id": self.chunk.id,
             "title": self.chunk.title,
@@ -975,16 +1026,16 @@ class SearchHit:
                 "checked_source_provenance": self.chunk.checked_source_provenance}
                 if self.chunk.checked_source_url else {}),
             **({"score": round(self.score, 3)} if self.ranked else {}),
-            "snippet": _evidence_excerpt(
-                self.chunk.text, 420, citation_text=self.chunk.markdown
-            ),
+            "snippet": self.preview(420),
             "source_urls": self.chunk.urls[:4],
             "type": self.chunk.type,
-            "date": (self.chunk.date or "-") if self.chunk.date_metadata else self.chunk.date,
-            **self.chunk.date_metadata,
-            **({"date_kind": self.chunk.date_metadata["content_date_basis"]} if self.chunk.date_metadata else {}),
+            "date": (self.chunk.date or "-") if "content_date_basis" in metadata else self.chunk.date,
+            **metadata,
+            **({"date_kind": metadata["content_date_basis"]} if "content_date_basis" in metadata else {}),
+            **({"date_kind": "event_date", "document_id": self.chunk.path,
+                "excerpt": self.chunk.markdown} if event else {}),
             "corpus": self.chunk.corpus,
-        }
+        })
 
 
 @dataclass
@@ -1007,11 +1058,13 @@ class WikiKnowledgeBase:
         source_dir: Path = DEFAULT_SOURCE_DIR,
         wiki_overlay_dir: Path | None = None,
         *, approved_registry_snapshot: Path | None = None,
+        prepared_wiki_snapshot: tuple[dict[str, str], str] | None = None,
     ) -> None:
         self.wiki_dir = wiki_dir
         self.source_dir = source_dir
         self.wiki_overlay_dir = wiki_overlay_dir
         self.approved_registry_snapshot = approved_registry_snapshot
+        self._prepared_wiki_snapshot = prepared_wiki_snapshot
         self.documents: list[WikiDocument] = []
         self.source_documents: list[WikiDocument] = []
         self.source_documents_by_title: dict[str, WikiDocument] = {}
@@ -1031,7 +1084,14 @@ class WikiKnowledgeBase:
         configured_registry = self.registry_database
         pages, self.public_registry_revision = None, None
         self.public_registry_unavailable = False
-        if configured_registry:
+        if self._prepared_wiki_snapshot is not None:
+            from climate_registry.publication import public_revision
+
+            pages, revision = self._prepared_wiki_snapshot
+            if self.approved_registry_snapshot is None or public_revision(configured_registry) != revision:
+                raise RuntimeError("prepared Wiki knowledge no longer matches its approved Registry snapshot")
+            self.public_registry_revision = revision
+        elif configured_registry:
             from climate_registry.publication import public_wiki_snapshot
             from climate_registry.read_api import RegistryContractError, RegistryUnavailableError
             try:
@@ -1087,6 +1147,22 @@ class WikiKnowledgeBase:
             registry_markdown[doc.file], "wiki", path_root="wiki")
             if doc.file in registry_markdown and registry_markdown[doc.file] != doc.markdown else doc
             for doc in wiki_docs]
+        from climate_registry.wiki import public_article_markdown
+        for doc in wiki_docs:
+            if doc.file.startswith(("article-", "pdf-article-", "registry-source-observation-")):
+                parts = doc.markdown.split("\n\n---\n\n## Activated intake projection\n\n")
+                if len(parts) > 1:
+                    doc.layers = [self._document_from_markdown(self.wiki_dir / doc.file, part, "wiki", path_root="wiki") for part in parts]
+                    for layer in doc.layers:
+                        layer.markdown = public_article_markdown(layer.markdown, strip_metadata=True)
+                        layer.text = _strip_markdown(layer.markdown)
+                        layer.words = len(_tokens(layer.text))
+                    doc.date = doc.layers[-1].date
+                    doc.date_metadata = doc.layers[-1].date_metadata
+                doc.markdown = public_article_markdown(doc.markdown, strip_metadata=True)
+                doc.text = _strip_markdown(doc.markdown)
+                doc.words = len(_tokens(doc.text))
+        self._approved_dates = pages is not None and self.public_registry_revision is not None
         wiki_chunks = [chunk for doc in wiki_docs for chunk in self._chunk_document(doc)]
         source_chunks = [chunk for doc in source_docs for chunk in self._chunk_document(doc)]
 
@@ -1138,7 +1214,10 @@ class WikiKnowledgeBase:
         *,
         path_root: str | None = None,
     ) -> WikiDocument:
-        markdown = _normalize_text(markdown)
+        from climate_registry.meeting_sections import DATES_WIKI_PAGE, without_meeting_markers
+        dates_page = corpus == "wiki" and path.name == DATES_WIKI_PAGE
+        if not dates_page:
+            markdown = _normalize_text(markdown)
         if is_registry_runtime_path(path.name):
             markdown = merge_registry_runtime_markdown(path.name, "", markdown)
         title = _title_from_file(path)
@@ -1147,7 +1226,7 @@ class WikiKnowledgeBase:
             links = [item.replace("wiki/", "").replace(".md", "").strip() for item in LINK_RE.findall(markdown)]
             links.extend(_local_wiki_markdown_links(markdown))
             links = list(dict.fromkeys(links))
-        text = _strip_markdown(markdown)
+        text = _strip_markdown(without_meeting_markers(markdown) if dates_page else markdown)
         doc = WikiDocument(
             title=title,
             path=f"{path_root or path.parent.name}/{path.name}",
@@ -1160,12 +1239,12 @@ class WikiKnowledgeBase:
             words=len(_tokens(text)),
             corpus=corpus,
         )
-        if corpus == "wiki" and path.name.startswith(("article-", "pdf-article-")):
+        if corpus == "wiki" and path.name.startswith(("article-", "pdf-article-", "registry-source-observation-")):
             presentation = _document_catalog_presentation(doc)
             if "content_date" in presentation:
                 from climate_registry.article_dates import CONTENT_DATE_FIELDS
                 doc.date_metadata = {key: value for key, value in presentation.items()
-                    if key in CONTENT_DATE_FIELDS or key == "published_candidate_sha256"}
+                    if key in CONTENT_DATE_FIELDS or key in {"published_candidate_sha256", "source_dates", "change_note"}}
                 doc.date = presentation["content_date"] or ""
         return doc
 
@@ -1304,6 +1383,38 @@ class WikiKnowledgeBase:
         )
 
     def _chunk_document(self, doc: WikiDocument) -> list[WikiChunk]:
+        if doc.layers:
+            chunks = []
+            index = 0
+            for position, layer in enumerate(doc.layers):
+                if position:
+                    index += 1  # Preserve the former activation-heading slot.
+                for chunk in self._chunk_single_document(layer):
+                    index += 1
+                    chunk.id = f"{doc.file}:{doc.corpus}:{index}"
+                    chunk.layer_index = position
+                    chunks.append(chunk)
+            return chunks
+        return self._chunk_single_document(doc)
+
+    def _chunk_single_document(self, doc: WikiDocument) -> list[WikiChunk]:
+        from climate_registry.meeting_sections import DATES_WIKI_PAGE, meeting_wiki_sections, without_meeting_markers
+        if doc.corpus == "wiki" and doc.file == DATES_WIKI_PAGE:
+            chunks = []
+            preamble = re.split(r"(?m)^## (?:.+)$", doc.markdown, maxsplit=1)[0]
+            sections = [(doc.title, preamble, {})] + meeting_wiki_sections(doc.markdown)
+            for index, (heading, markdown, reference) in enumerate(sections, start=1):
+                chunk = self._build_chunk(doc, heading, without_meeting_markers(markdown).splitlines(), index)
+                if chunk is None:
+                    continue
+                if self._approved_dates and reference:
+                    # Reordering the shared Dates page cannot retarget a saved citation.
+                    chunk.id = "dates:" + reference["published_candidate_sha256"]
+                    chunk.title = heading
+                    chunk.markdown = markdown
+                    chunk.date_metadata = reference
+                chunks.append(chunk)
+            return chunks
         if (is_registry_runtime_path(doc.file) and doc.file.startswith("registry-source-observation")
                 and "## PDF report observation:" not in doc.markdown):
             return []
@@ -1498,8 +1609,9 @@ class WikiKnowledgeBase:
         return [report_date for report_date in requested_dates if report_date in available]
 
     def document_catalog(self, github_blob_base_url: str = "") -> list[dict[str, Any]]:
+        from climate_registry.wiki import public_article_dates
         return [
-            {
+            public_article_dates({
                 "title": doc.title,
                 **_document_catalog_presentation(doc),
                 "path": doc.path,
@@ -1519,7 +1631,7 @@ class WikiKnowledgeBase:
                     if github_blob_base_url and doc.type == "daily" and doc.title in self.source_documents_by_title
                     else None
                 ),
-            }
+            })
             for doc in self.documents
         ]
 
@@ -1566,7 +1678,7 @@ class WikiKnowledgeBase:
             )
             date_match = bool(
                 requested_date_set
-                and (chunk.date in requested_date_set or any(day in chunk.title for day in requested_date_set))
+                and ((chunk.date_metadata.get("content_date_precision") != "month" and chunk.date in requested_date_set) or any(day in chunk.title for day in requested_date_set))
             )
             if (
                 not overlap
@@ -1612,7 +1724,7 @@ class WikiKnowledgeBase:
                 if requested_date in chunk.title:
                     score += 6.0
                     reason_parts.append("requested date in title")
-                elif requested_date == chunk.date:
+                elif requested_date == chunk.date and chunk.date_metadata.get("content_date_precision") != "month":
                     score += 3.0
                     reason_parts.append("requested date")
 
@@ -1671,7 +1783,8 @@ class WikiKnowledgeBase:
         deduped: list[SearchHit] = []
         seen: set[tuple[str, str]] = set()
         for hit in scored:
-            key = (hit.chunk.path, hit.chunk.heading)
+            chunk = hit.chunk
+            key = (chunk.path, chunk.id if chunk.date_metadata.get("entity_kind") in {"meeting", "pdf_meeting"} else chunk.heading)
             if key in seen:
                 continue
             seen.add(key)
@@ -1688,9 +1801,10 @@ class AgenticWikiResponder:
         source_dir: Path = DEFAULT_SOURCE_DIR,
         wiki_overlay_dir: Path | None = None,
         *, approved_registry_snapshot: Path | None = None,
+        prepared_wiki_snapshot: tuple[dict[str, str], str] | None = None,
     ) -> None:
         self.kb = WikiKnowledgeBase(wiki_dir, source_dir, wiki_overlay_dir,
-            approved_registry_snapshot=approved_registry_snapshot)
+            approved_registry_snapshot=approved_registry_snapshot, prepared_wiki_snapshot=prepared_wiki_snapshot)
         self.model = os.getenv("OPENAI_MODEL", "gpt-5.2")
         self.temperature = float(os.getenv("OPENAI_TEMPERATURE", "0.2"))
         self.base_source_url = self._github_blob_base_url()
@@ -1924,7 +2038,7 @@ class AgenticWikiResponder:
             date_scoped_hits = [
                 hit
                 for hit in synthesis_hits
-                if hit.chunk.date in requested_date_set
+                if hit.chunk.date in requested_date_set and hit.chunk.date_metadata.get("content_date_precision") != "month"
                 and not _is_boilerplate_heading(hit.chunk.heading)
             ]
             if date_scoped_hits:
@@ -2142,7 +2256,7 @@ class AgenticWikiResponder:
             if context_title and hit.chunk.corpus == "source" and hit.chunk.title == context_title:
                 context_bonus += 4.5
             date_bonus = 0.0
-            if requested_dates and hit.chunk.date in set(requested_dates):
+            if requested_dates and hit.chunk.date in set(requested_dates) and hit.chunk.date_metadata.get("content_date_precision") != "month":
                 date_bonus += 3.0
             if asks_report_summary and hit.chunk.type == "daily":
                 date_bonus += 2.0
@@ -2161,7 +2275,7 @@ class AgenticWikiResponder:
                 candidates = [
                     hit
                     for hit in ranked
-                    if hit.chunk.date == requested_date and hit.chunk.id not in selected_ids
+                    if hit.chunk.date == requested_date and hit.chunk.date_metadata.get("content_date_precision") != "month" and hit.chunk.id not in selected_ids
                 ]
                 if not candidates:
                     continue
@@ -2222,6 +2336,7 @@ class AgenticWikiResponder:
             hit
             for hit in hits
             if hit.chunk.date == requested_date and hit.chunk.corpus == corpus
+            and hit.chunk.date_metadata.get("content_date_precision") != "month"
         ]
         if fallback_candidates:
             return fallback_candidates
@@ -2580,8 +2695,10 @@ class AgenticWikiResponder:
         )
         for index, hit in enumerate(hits, start=1):
             source_urls = "\n".join(f"URL: {url}" for url in hit.chunk.urls[:4])
+            from climate_registry.wiki import public_date
+            display_date = public_date(hit.chunk.date, hit.chunk.date_metadata.get("content_date_precision"))
             block = (
-                f"[{index}] {hit.chunk.corpus.upper()} | {hit.chunk.path} | {hit.chunk.heading} | {hit.chunk.date}\n"
+                f"[{index}] {hit.chunk.corpus.upper()} | {hit.chunk.path} | {hit.chunk.heading} | {display_date}\n"
                 f"{_evidence_excerpt(hit.chunk.text, block_limit, citation_text=hit.chunk.markdown)}\n"
                 f"{source_urls}".strip()
             )
@@ -2594,19 +2711,26 @@ class AgenticWikiResponder:
     def _offline_executive_answer(self, question: str, hits: list[SearchHit]) -> str:
         requested_dates = _requested_dates(question, self.kb.latest_date)
         if not requested_dates:
+            leading = hits[0].chunk
+            overview = _shorten(leading.text, 420)
+            approved_quote = _approved_monthly_pdf_quote(leading, 1, len(overview))
             lines = [
                 "I found relevant evidence, but no OpenAI API key is configured, so this is a structured extractive report.",
                 "",
                 "Executive Summary:",
-                _shorten(hits[0].chunk.text, 420),
+                approved_quote or overview,
                 "",
                 "Major Themes:",
             ]
             for index, hit in enumerate(hits[:5], start=1):
-                lines.append(
-                    f"- [{index}] {hit.chunk.path}: "
-                    f"{_evidence_excerpt(hit.chunk.text, 220, citation_text=hit.chunk.markdown)}"
-                )
+                preview = _evidence_excerpt(hit.chunk.text, 220, citation_text=hit.chunk.markdown)
+                quote = _approved_monthly_pdf_quote(hit.chunk, index, len(preview))
+                if quote is not None:
+                    if index == 1:
+                        quote = f"See the cited source. [{index}]"
+                    lines.extend([f"- {hit.chunk.path}:", quote])
+                else:
+                    lines.append(f"- [{index}] {hit.chunk.path}: {preview}")
             lines.append("")
             lines.append("Set OPENAI_API_KEY in .env to enable synthesized reports.")
             return "\n".join(lines)
@@ -2681,6 +2805,24 @@ class AgenticWikiResponder:
         answer_mode: AnswerMode,
     ) -> str:
         del language  # Current offline mode is English-only in practice.
+        from .article_citations import approved_pdf_publication_month, approved_publication_answer, publication_source
+
+        if (answer_mode in {"brief", "executive"} and hits
+                and approved_pdf_publication_month(hits[0].chunk.date_metadata, hits[0].chunk.path)
+                and not _requested_dates(question, self.kb.latest_date)):
+            # A source-focused answer can use the original preview allowance for approved evidence.
+            # Generic index previews add no facts about this report.
+            evidence_hits = hits[:5]
+            limit = 240 if answer_mode == "brief" else 220
+            budget = sum(len(hit.preview(limit)) for hit in evidence_hits)
+            if answer_mode == "executive":
+                budget += len(_shorten(hits[0].chunk.text, 420))
+            records = {str(index): publication_source({**hit.chunk.date_metadata, "path": hit.chunk.path},
+                hit.chunk.document_title, _approved_pdf_observation_summary(hit.chunk.markdown))
+                for index, hit in enumerate(evidence_hits, start=1)
+                if hit.chunk.date_metadata.get("published_candidate_sha256")
+                and hit.chunk.path.startswith("wiki/registry-source-observation-pdf-article-occurrence-")}
+            return approved_publication_answer(records, budget)
 
         if answer_mode == "brief":
             lines = [
@@ -2690,10 +2832,12 @@ class AgenticWikiResponder:
             ]
             for index, hit in enumerate(hits[:5], start=1):
                 corpus = "raw source" if hit.chunk.corpus == "source" else "wiki"
-                lines.append(
-                    f"- [{index}] ({corpus}) {hit.chunk.title}: "
-                    f"{_evidence_excerpt(hit.chunk.text, 240, citation_text=hit.chunk.markdown)}"
-                )
+                preview = hit.preview(240)
+                quote = _approved_monthly_pdf_quote(hit.chunk, index, len(preview))
+                if quote is not None:
+                    lines.extend([f"- {hit.chunk.title}:", quote])
+                else:
+                    lines.append(f"- [{index}] ({corpus}) {hit.chunk.title}: {preview}")
             lines.append("")
             lines.append("Set OPENAI_API_KEY in .env to enable synthesized answers.")
             return "\n".join(lines)
@@ -2713,7 +2857,7 @@ class AgenticWikiResponder:
             ]
             used_dates: set[str] = set()
             for hit in hits:
-                if hit.chunk.date not in report_dates or hit.chunk.date in used_dates:
+                if hit.chunk.date not in report_dates or hit.chunk.date in used_dates or hit.chunk.date_metadata.get("content_date_precision") == "month":
                     continue
                 if _is_boilerplate_heading(hit.chunk.heading):
                     continue
@@ -2736,21 +2880,63 @@ class AgenticWikiResponder:
             return "\n".join(lines)
 
         leading = hits[0]
+        direct = _shorten(leading.chunk.text, 520)
+        evidence_hits = hits[:8]
+        previews = [hit.preview(420) for hit in evidence_hits]
+        budget = len(direct) + sum(map(len, previews))
+        month = approved_pdf_publication_month(leading.chunk.date_metadata, leading.chunk.path)
+        if month:
+            direct = f"Published in {month}. See the cited source for the full approved summary. [1]"
+        exact_title = _strip_markdown(question).casefold() == (leading.chunk.document_title or "").casefold()
+        if (self.kb._approved_dates
+                and leading.chunk.path.startswith("wiki/registry-source-observation-pdf-article-occurrence-")
+                and leading.chunk.date_metadata.get("published_candidate_sha256")
+                and (month or exact_title)):
+            matches = {chunk.date_metadata.get("published_candidate_sha256") for chunk in self.kb.chunks
+                if chunk.path.startswith("wiki/registry-source-observation-pdf-article-occurrence-")
+                and (chunk.document_title or "").casefold() == (leading.chunk.document_title or "").casefold()}
+            if len(matches) == 1:
+                summary = _approved_pdf_observation_summary(leading.chunk.markdown)
+                if summary:
+                    citation = " [1]"
+                    if len(summary) + len(citation) > budget:
+                        if month:
+                            summary = f"Published in {month}. See the cited source for the full approved summary."
+                        else:
+                            citation += " (Approved summary shortened. See the cited source for the full summary.)"
+                            summary = _shorten(summary, budget - len(citation) - 3)
+                    elif month and not exact_title:
+                        date_line = f"\nPublished in {month}. [1]"
+                        if len(summary) + len(citation) + len(date_line) <= budget:
+                            citation += date_line
+                    direct = summary + citation
+                    extra = len(direct) + sum(map(len, previews)) - budget
+                    # Reuse the leading source's repeated preview first, then the least relevant previews.
+                    for position in (0, *range(len(previews) - 1, 0, -1)):
+                        if extra <= 0:
+                            break
+                        preview = previews[position]
+                        limit = len(preview) - extra
+                        previews[position] = _shorten(preview, limit - 3) if limit > 3 else ""
+                        extra -= len(preview) - len(previews[position])
         lines = [
             "I found relevant evidence, but no OpenAI API key is configured, so this is a detailed extractive answer.",
             "",
             "Direct answer:",
-            _shorten(leading.chunk.text, 520),
+            direct,
             "",
             "Detailed evidence:",
         ]
-        for index, hit in enumerate(hits[:8], start=1):
+        for index, (hit, preview) in enumerate(zip(evidence_hits, previews), start=1):
             corpus = "raw source" if hit.chunk.corpus == "source" else "wiki"
+            if approved_pdf_publication_month(hit.chunk.date_metadata, hit.chunk.path):
+                pointer = "See the cited source for the full approved summary."
+                preview = pointer if len(pointer) <= len(preview) else ""
             lines.append(
                 f"- [{index}] ({corpus}) {hit.chunk.path} | {hit.chunk.heading}: "
-                f"{_evidence_excerpt(hit.chunk.text, 420, citation_text=hit.chunk.markdown)}"
+                f"{preview}"
             )
-        source_hits = [hit for hit in hits[:8] if hit.chunk.corpus == "source"]
+        source_hits = [hit for hit in evidence_hits if hit.chunk.corpus == "source"]
         if source_hits:
             lines.extend(
                 [

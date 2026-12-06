@@ -13,8 +13,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from agentic_wiki.article_citations import (
+    ANSWER_CITATIONS as _ANSWER_CITATIONS, approved_change_note_block, approved_publication_date, article_date_answer_gaps, cited_article_claims,
+    cited_publication_dates, covers_approved_event_evidence, is_approved_publication_answer, misleading_summary_date_headings,
+    publication_answer_numbers, publication_claim_is_supported, publication_source, requests_article_dates,
+    unsupported_publication_evidence,
+)
+
 from .acquisition_review import digest
 from .publication import ENTITY_TABLES, public_revision, resolve_database
+from .meeting_sections import DATES_WIKI_PAGE, has_approved_meeting_details, meeting_wiki_sections
 from .read_api import RegistryReader
 
 SURFACES = ("display_api", "wiki_export", "rag", "chat")
@@ -27,7 +35,7 @@ FACT_FIELDS = (
     "publication_date", "updated_date", "revision_date", "first_collected_at", "collected_at",
     "content_date", "content_date_basis", "content_date_label", "content_date_authority",
     "content_date_precision", "content_date_normalization", "content_date_evidence",
-    "publication_date_evidence", "updated_date_evidence", "revision_date_evidence",
+    "publication_date_evidence", "updated_date_evidence", "revision_date_evidence", "reviewed_pdf_source_dates",
     "publication_date_verification", "updated_date_verification", "revision_date_verification",
     "manual_date_overrides", "content_update", "summary_label", "source", "kind", "event_type",
     "date_precision", "raw_date", "start_date", "end_date", "deadline_date", "timezone", "status",
@@ -43,13 +51,18 @@ PROVENANCE_FIELDS = (
     "core_article_id", "canonical_event_id", "canonical_pdf_event_id", "content_version_id",
     "source_url", "source_id", "source_kind", "source_revision_sha256", "published_candidate_sha256",
     "summary", "display_summary", "summary_label", "summary_basis", "verification_status",
-    "metadata_only", "publication_date", "publication_date_evidence", "updated_date", "revision_date",
+    "metadata_only", "publication_date", "publication_date_evidence", "updated_date", "updated_date_evidence",
+    "revision_date", "revision_date_evidence",
     "start_date", "end_date", "deadline_date", "date_precision", "source_provenance",
     "canonical_occurrence_mappings", "owner_agent_verification", "manual_verification",
 )
 RETRIEVAL_DATE_FIELDS = ("content_date", "content_date_basis", "content_date_precision", "content_date_authority",
-    "content_date_normalization", "content_date_label", "content_date_evidence", "content_version_id", "published_candidate_sha256")
+    "content_date_normalization", "content_date_label", "content_date_evidence", "content_version_id", "published_candidate_sha256",
+    "source_dates")
 EVENT_DATE_FIELDS = ("start_date", "end_date", "deadline_date", "date_precision", "deadline_type")
+_EVENT_DATE_LABEL = re.compile(r"^(Date\(s\)|Start date|End date|Deadline|Date precision|Deadline type|Effective date|"
+    r"Registration deadline|(?:Derived )?Submission deadline|Expert nomination deadline|Planned report availability):\s*(.+)$", re.I)
+_EVENT_CLAUSE_BOUNDARY = re.compile(r"(?<=[。！？；;])(?=\s*\S)\s*|(?<=[.!?])(?:\s+|(?=[A-Z]))")
 
 
 def _sha(text):
@@ -59,6 +72,13 @@ def _sha(text):
 def content_facts(payload):
     """Common current-version contract for native public DTOs, without history bodies."""
     result = {key: payload.get(key) for key in FACT_FIELDS}
+    if payload.get("event_id"):
+        result.update({key: payload.get(key) for key in (
+            "raw_time_text", "online_url", "website_relevance_reason", "deadline_derivation")})
+    elif payload.get("article_id"):
+        from .wiki import wiki_content_date_metadata
+        if source_dates := wiki_content_date_metadata(payload).get("source_dates"):
+            result["source_dates"] = source_dates
     for key in ("content", "available_content"):
         value = payload.get(key) or {}
         result[key] = {field: value.get(field) for field in (
@@ -111,28 +131,108 @@ def _referenced_denial(answer, statement):
     return False
 
 
-def _answer_for_hit(answer, hit, document, position):
+def _event_answer_line(line):
+    from agentic_wiki.wiki_agent import _strip_markdown
+
+    return _strip_markdown(re.sub(r"^\s*(?:[-+*]|\d+[.)])\s+", "", line))
+
+
+def _cited_event_claims(answer, source_index, title):
+    from agentic_wiki.wiki_agent import _strip_markdown
+
+    title = _strip_markdown(title)
+    claims = []
+    for block in answer.split("\n\n"):
+        start = 0
+        for citation in _ANSWER_CITATIONS.finditer(block):
+            before = block[start:citation.start()].rstrip()
+            start = citation.end()
+            if not before or str(source_index) not in re.findall(r"\d+", citation[0]):
+                continue
+            line = _event_answer_line(before.splitlines()[-1]).lstrip(" .!?;。！？；")
+            claim = _EVENT_CLAUSE_BOUNDARY.split(line)[-1]
+            if claim.casefold().startswith(title.casefold()):
+                claims.append(claim)
+            elif claim == line and _EVENT_DATE_LABEL.match(claim):
+                # A date field can inherit only the heading of its uninterrupted list.
+                lines = block[:citation.start()].rstrip().splitlines()
+                for prior in reversed(lines[:-1]):
+                    heading = _event_answer_line(_ANSWER_CITATIONS.sub("", prior))
+                    if _EVENT_DATE_LABEL.match(heading):
+                        continue
+                    heading = heading.rstrip(" :：")
+                    if heading.casefold() == title.casefold():
+                        claims.extend((title, claim))
+                    break
+    return "\n".join(claims)
+
+
+def _answer_for_hit(answer, hit, document, position, *, event_title=None):
     """Recognize only this source's native brief item, retaining visible claim text."""
+    source_index = hit.get("index") or position
     if not re.search(r"(?m)^- \[\d+\] \((?:wiki|raw source)\) ", answer):
+        if event_title and hit.get("index") is not None:
+            citation = f"[{source_index}]"
+            blocks = re.split(r"(?m)(?=^\d+\. \*\*[^\n]+\*\* \[\d+\]$)", answer)
+            if len(blocks) > 1:
+                heading = f"{source_index}. **{event_title[:300]}** {citation}"
+                excerpt = hit["excerpt"]
+                for block in blocks:
+                    label, _, body = block.partition("\n")
+                    if label != heading:
+                        continue
+                    if body == excerpt or body.startswith(excerpt + "\n") or body.rstrip() == excerpt.partition("\n")[2]:
+                        return excerpt, source_index
+                    fields = []
+                    for line in body.splitlines():
+                        line = _event_answer_line(line)
+                        if not _EVENT_DATE_LABEL.match(line):
+                            break
+                        citation = _ANSWER_CITATIONS.search(line)
+                        if citation is None:
+                            fields.append(line)
+                            continue
+                        claim = line[:citation.start()].rstrip()
+                        # Only the first citation can qualify the leading date field.
+                        if not _EVENT_CLAUSE_BOUNDARY.search(claim) and str(source_index) in re.findall(r"\d+", citation[0]):
+                            fields.append(claim)
+                    if fields:
+                        return "\n".join([event_title, *fields]), source_index
+            return _cited_event_claims(answer, source_index, event_title), source_index
         return answer, None
     from agentic_wiki.wiki_agent import _strip_markdown, _evidence_excerpt
-    source_index = hit.get("index") or position
     titles = {Path(document["page"]).stem, document["markdown"].split("\n", 1)[0].removeprefix("# ")}
+    if event_title:
+        titles = {event_title}
     if hit.get("title") is not None:
         titles &= {hit["title"]}
     corpus = {"wiki": "wiki", "source": "raw source"}.get(hit.get("corpus"))
     labels = re.escape(corpus) if corpus else "wiki|raw source"
     for title in titles:
-        match = re.search(r"(?m)^- \[" + re.escape(str(source_index)) + r"\] \((?:" + labels + r")\) "
-            + re.escape(title) + r": ([^\n]*)$", answer)
+        prefix = r"(?m)^- \[" + re.escape(str(source_index)) + r"\] \((?:" + labels + r")\) "
+        match = re.search(prefix + re.escape(title) + r": ([^\n]*)$", answer)
+        limit = 240
+        if match is None and event_title:
+            match = re.search(prefix + re.escape(hit["document_id"] + " | " + title) + r": ([^\n]*)$", answer)
+            limit = 420
         if match is None:
             continue
-        excerpt = hit["excerpt"]
+        excerpt = hit["excerpt"].removeprefix(f"## {event_title}\n") if event_title else hit["excerpt"]
         text = _strip_markdown(excerpt)
-        if match[1] != _evidence_excerpt(text, 240, citation_text=excerpt):
+        if match[1] != _evidence_excerpt(text, limit, citation_text=excerpt):
             continue
-        # These are the same visible source characters used by the native 240-character renderer.
-        visible = text[:240].rstrip()
+        # Accept only source lines fully present within the rendered excerpt.
+        visible = text[:limit].rstrip()
+        if event_title:
+            lines = [event_title]
+            for line in excerpt.splitlines():
+                line = _strip_markdown(line)
+                if line and not visible.startswith(line):
+                    break
+                if line:
+                    lines.append(line)
+                    visible = visible[len(line):].lstrip()
+            return "\n".join(lines), source_index
         start, end = 0, len(visible)
         heading = re.match(r"^#{1,4}\s+([^\n]+)\n", excerpt)
         if heading and heading[1] in {"Article semantic summary", "Registry article-version summary", "Verified article content"}:
@@ -148,8 +248,12 @@ def _answer_for_hit(answer, hit, document, position):
     return "", source_index
 
 
+def _claim_sentences(text):
+    return [value for value in re.split(r"(?<=[.!?;])\s+|\n+", text) if value.strip()]
+
+
 def _answer_covers(answer, statement):
-    statements = [value for value in re.split(r"(?<=[.!?;])\s+|\n+", statement) if value.strip()]
+    statements = _claim_sentences(statement)
     if len(statements) > 1:
         return all(_answer_covers(answer, value) for value in statements)
     required = _statement_tokens(statement)
@@ -166,6 +270,34 @@ def _answer_covers(answer, statement):
         if actual == required:
             return True
     return False
+
+
+def _native_pdf_summary_answer(answer, hit, document):
+    from agentic_wiki.article_citations import _cited_spans
+    from agentic_wiki.wiki_agent import _approved_pdf_observation_summary, _strip_markdown
+
+    title = Path(document["page"]).stem
+    if not title.startswith("registry-source-observation-pdf-article-occurrence-"):
+        return None
+    excerpt = hit["excerpt"]
+    if not (summary := _approved_pdf_observation_summary(excerpt)):
+        return None
+    indices = {number for start, end, numbers in _cited_spans(answer)
+        if answer[start:end].strip() == f"> {summary}" for number in numbers}
+    direct = f"Direct answer:\n{summary}"
+    for block in answer.split("\n\n"):
+        if block.startswith(direct):
+            suffix, separator, date_line = block[len(direct):].partition("\n")
+            if re.fullmatch(r" \[[1-9][0-9]*\](?: *\[[1-9][0-9]*\])*", suffix):
+                references = set(re.findall(r"[0-9]+", suffix))
+                dated = re.fullmatch(r"Published in \d{4}-\d{2}\. \[([1-9][0-9]*)\]", date_line)
+                if not separator or dated and dated[1] in references:
+                    indices.update(references)
+        heading, _, body = block.partition("\n")
+        context = re.fullmatch(rf"([1-9][0-9]*)\. \*\*{re.escape(title)}\*\* \[\1\]", heading)
+        if context and body.strip() == _strip_markdown(excerpt):
+            indices.add(context[1])
+    return (summary, indices) if indices else None
 
 
 def _quantitative_paraphrase(answer, facts, requirement):
@@ -245,7 +377,7 @@ def _event_expected_dates(facts):
 def _event_date_literal(value):
     from datetime import date
     from climate_monitor.pdf_intake import _MONTH, _parse_calendar_date
-    value = re.sub(r"\[\d+\]", "", value).strip().rstrip(".;")
+    value = re.sub(r"\[\d+\]", "", value).strip().rstrip(" .;!?。；！？")
     iso = r"20\d{2}-\d{2}(?:-\d{2})?"
     interval = re.fullmatch(rf"({iso})\s*(?:to|through|until|[–—])\s*({iso})", value, re.I)
     if interval:
@@ -268,26 +400,43 @@ def _event_date_literal(value):
 def _event_date_evidence(facts, evidence):
     expected = _event_expected_dates(facts)
     values = {field: set() for field in EVENT_DATE_FIELDS}
+    if facts.get("event_type") in {"effective_date", "planned_report_availability"}:
+        expected["event_type"] = facts["event_type"]
+        values["event_type"] = set()
     def add(field, value):
         if value not in {None, ""}:
             values[field].add(value)
-    metadata = {**{field: evidence[field] for field in EVENT_DATE_FIELDS if field in evidence}, **(evidence.get("date_metadata") or {})}
-    for field in EVENT_DATE_FIELDS:
+    metadata = {**{field: evidence[field] for field in values if field in evidence}, **(evidence.get("date_metadata") or {})}
+    for field in values:
         add(field, metadata.get(field))
     text = evidence.get("excerpt") or ""
+    name = " ".join((facts.get("name") or "").split())
     sections = re.split(r"(?m)^##\s+", text)
     if len(sections) > 1:
-        text = "\n".join(section for section in sections[1:] if section.splitlines()[0].strip() == facts.get("name"))
+        text = "\n".join(section for section in sections[1:]
+                         if section.splitlines()[0].strip() == name)
     for line in re.split(r"\n|(?<=[.!?])\s+", text):
         line = re.sub(r"^PDF observation:\s*", "", line.strip(), flags=re.I)
-        name = facts.get("name") or ""
         if name and line.casefold().startswith(name.casefold()):
             line = line[len(name):].lstrip(" .:")
-        label = re.match(r"^(Date\(s\)|Start date|End date|Deadline|Date precision|Deadline type):\s*(.+)$", line, re.I)
+        label = _EVENT_DATE_LABEL.match(line)
         role = "interval"
         if label:
             role = {"date(s)": "interval", "start date": "start_date", "end date": "end_date", "deadline": "deadline_date",
-                "date precision": "date_precision", "deadline type": "deadline_type"}[label[1].casefold()]
+                "date precision": "date_precision", "deadline type": "deadline_type",
+                "effective date": "start_date", "registration deadline": "deadline_date", "submission deadline": "deadline_date",
+                "derived submission deadline": "deadline_date", "expert nomination deadline": "deadline_date",
+                "planned report availability": "deadline_date"}[label[1].casefold()]
+            if label[1].casefold() == "effective date" and "event_type" in values:
+                add("event_type", "effective_date")
+            if label[1].casefold() == "registration deadline":
+                add("deadline_type", "registration")
+            if label[1].casefold() in {"submission deadline", "derived submission deadline"}:
+                add("deadline_type", "submission")
+            if label[1].casefold() == "expert nomination deadline":
+                add("deadline_type", "nomination")
+            if label[1].casefold() == "planned report availability" and "event_type" in values:
+                add("event_type", "planned_report_availability")
             line = label[2]
         else:
             deadline = re.match(r"^(registration|submission|application)\s+(?:closes?|ends?|deadline(?:\s+is)?)\s+(?:on\s+)?(.+)$", line, re.I)
@@ -297,7 +446,7 @@ def _event_date_evidence(facts, evidence):
             else:
                 line = re.sub(r"^(?:runs|takes place|meets|is held|is scheduled|will be held)\s+(?:from|on|in|for)\s+", "", line, flags=re.I)
         if role in {"date_precision", "deadline_type"}:
-            add(role, line.strip().rstrip(".;").casefold())
+            add(role, line.strip().rstrip(" .;!?。；！？").casefold())
             continue
         try:
             parsed = _event_date_literal(line)
@@ -318,17 +467,39 @@ def _event_date_evidence(facts, evidence):
     return sorted(missing), sorted(mismatched)
 
 
-def _retrieval_dates(facts, hit):
+def _retrieval_dates(facts, hit, *, public=False):
     if facts.get("event_id"):
         return _event_date_evidence(facts, hit)
     if facts.get("content_date_basis") is None:
-        return [], []
+        metadata = hit.get("date_metadata") or hit
+        return [], ["source_dates"] if metadata.get("source_dates") != facts.get("source_dates") else []
     metadata = hit.get("date_metadata")
     if not isinstance(metadata, dict):
         metadata = {field: hit[field] for field in RETRIEVAL_DATE_FIELDS if field in hit}
     expected = {field: facts.get(field) for field in RETRIEVAL_DATE_FIELDS if facts.get(field) is not None}
     expected.update(date=facts.get("content_date") or "", date_kind=facts["content_date_basis"])
+    if public:
+        from climate_registry.wiki import public_article_dates
+        expected = public_article_dates(expected)
     actual = {**metadata, **{field: hit[field] for field in ("date", "date_kind") if field in hit}}
+    if "source_dates" in actual:
+        actual["source_dates"] = actual["source_dates"] or {}
+        expected["source_dates"] = facts.get("source_dates") or {}
+    if public:
+        from .wiki import public_article_dates
+        projected_facts = public_article_dates(facts)
+        for field in ("updated_date_evidence", "revision_date_evidence", "content_update", "manual_date_overrides"):
+            if field in hit:
+                actual[field] = hit[field]
+            if field in actual:
+                expected[field] = projected_facts.get(field)
+        publication_fields = ("publication_date", "publication_date_evidence")
+        if any(field in hit or field in actual for field in publication_fields):
+            for field in publication_fields:
+                if field in hit:
+                    actual[field] = hit[field]
+                if projected_facts.get(field) is not None:
+                    expected[field] = projected_facts[field]
     if facts.get("content_date") is None and actual.get("date") == "-":
         actual["date"] = ""  # SearchHit.to_source's explicit unknown-date display sentinel.
     missing = sorted(field for field in expected if field not in actual or actual[field] is None)
@@ -336,6 +507,239 @@ def _retrieval_dates(facts, hit):
     if metadata.get("content_date_normalization") != facts.get("content_date_normalization"):
         mismatched.append("content_date_normalization")
     return missing, mismatched
+
+
+def _pdf_observation_date_metadata(page, markdown):
+    if not re.fullmatch(r"registry-source-observation-[A-Za-z0-9_-]+\.md", page or ""):
+        return {}
+    return _wiki_date_metadata(markdown)
+
+
+def _wiki_date_metadata(markdown):
+    metadata = re.findall(r"(?m)^Content date metadata: (\{[^\n]+\})$", markdown or "")
+    return json.loads(metadata[0]) if len(metadata) == 1 else {}
+
+
+def _retrieval_page_facts(facts, page, frozen_markdown):
+    if re.fullmatch(r"article-[A-Za-z0-9_-]+\.md", page or ""):
+        source_dates = _wiki_date_metadata(frozen_markdown).get("source_dates")
+        return {**facts, "source_dates": source_dates} if source_dates else facts
+    scoped = _pdf_observation_date_metadata(page, frozen_markdown)
+    if not scoped:
+        return facts
+    return {**facts, "source_dates": scoped.get("source_dates"), **{field: scoped[field] for field in RETRIEVAL_DATE_FIELDS
+        if field.startswith("content_date") and field in scoped}}
+
+
+def _without_native_pdf_evidence(answer, citations):
+    """A verified, verbatim native evidence preview is a quote, not another answer claim."""
+    from agentic_wiki.wiki_agent import _evidence_excerpt, _shorten, _strip_markdown
+
+    lines = answer.splitlines()
+    for citation in citations:
+        month_only = len(approved_publication_date(citation) or "") == 7
+        excerpt = citation["excerpt"]
+        visible = _strip_markdown(excerpt)
+        heading = re.search(r"(?m)^## (PDF report observation: [^\n]+)$", excerpt)
+        if not heading:
+            continue
+        index = citation["index"]
+        path = citation["document_id"]
+        prefix = f"- [{index}] (wiki) {path} | {heading[1]}: "
+        preview = _evidence_excerpt(visible, 420, citation_text=excerpt)
+        native_context = f"{index}. **{Path(path).stem}** [{index}]"
+        for position, line in enumerate(lines):
+            if line.startswith(prefix):
+                shown = line[len(prefix):]
+                if (shown in {"See the cited source for the full approved summary.", ""}
+                        or not month_only and (shown == preview or shown == _shorten(preview, len(shown) - 3))):
+                    lines[position] = ""
+            elif not month_only and line == native_context and position + 1 < len(lines) and lines[position + 1] == visible:
+                lines[position:position + 2] = ["", ""]
+    return "\n".join(lines)
+
+
+def _without_native_article_briefs(answer, citations, frozen_markdown):
+    lines = answer.splitlines()
+    for citation in citations:
+        index = citation["index"]
+        document = {"page": Path(citation["document_id"]).name, "markdown": frozen_markdown or ""}
+        for position, line in enumerate(lines):
+            if _answer_for_hit(line, citation, document, index)[1] == index:
+                lines[position] = ""
+    return "\n".join(lines)
+
+
+def _publication_claim_gaps(answer, citations, facts, key, frozen_markdown, question, other_sources):
+    approved = approved_publication_date(facts)
+    controlled = is_approved_publication_answer(answer)
+    article = publication_source({"date_metadata": facts})
+    dates_requested = (key[0] == "article" and requests_article_dates(question, facts.get("title") or "")
+        and (article.date or article.change_dates))
+    if not (controlled or approved or key[0] == "article"):
+        return []
+    matching = {str(source["index"]): source for source in citations if type(source.get("index")) is int}
+    if not matching:
+        if dates_requested:
+            return [{"code": "chat_publication_date_subject_unverified", "entity": list(key), "field": "publication_date"}]
+        return []
+    codes = set()
+    heading = re.match(r"#\s+([^\n]+)", frozen_markdown or "")
+    title = heading[1] if heading else facts.get("title")
+    from agentic_wiki.wiki_agent import _approved_pdf_observation_summary, _approved_registry_article_summary, _strip_markdown
+    summary = _approved_pdf_observation_summary(frozen_markdown or "")
+    if (controlled or key[0] == "article") and not summary:
+        summary = _approved_registry_article_summary(frozen_markdown or "")
+    title_key = _strip_markdown(title or "").casefold()
+    sources = {**other_sources, **{number: publication_source(citation, title, summary)
+        for number, citation in matching.items()}}
+    if controlled or key[0] == "article":
+        # The date lines are rendered from per-reference Registry values. Treat them as
+        # such, rather than trying to infer the implied subject from prose.
+        trusted = {number: source for number, source in sources.items() if number not in matching}
+        trusted.update({number: source for number, source in sources.items()
+            if number in matching and _article_change_note_matches(facts, matching[number])
+            and not any(_retrieval_dates(facts, matching[number], public=True))})
+        if controlled:
+            verified_dates = any(number in matching and (source.date or source.change_dates)
+                for number, source in trusted.items() if number in publication_answer_numbers(answer))
+            unverified = dates_requested and not verified_dates or unsupported_publication_evidence(answer, trusted)
+        else:
+            verified_citations = [citation for number, citation in matching.items() if number in trusted]
+            checked_answer = _without_native_article_briefs(answer, verified_citations, frozen_markdown)
+            unverified = article_date_answer_gaps(checked_answer, trusted, question)
+        if unverified:
+            return [{"code": "chat_publication_date_subject_unverified", "entity": list(key), "field": "publication_date"}]
+        return []
+    checked_answer = _without_native_pdf_evidence(answer, matching.values())
+    if len(approved) == 7 and unsupported_publication_evidence(checked_answer, sources):
+        codes.add("chat_publication_date_subject_unverified")
+    claims = tuple(cited_publication_dates(checked_answer, sources, question))
+    if any(matching.keys() & numbers for _, _, numbers, _, _ in
+            misleading_summary_date_headings(checked_answer, sources, publication_claims=claims)):
+        codes.add("chat_publication_date_subject_unverified")
+    for claim in claims:
+        if claim.subject == "other" or claim.bound and not matching.keys() & set(claim.bound):
+            continue
+        if (claim.named_references
+                and all(number not in matching and _strip_markdown(sources[number].title).casefold() != title_key
+                    for number in claim.named_references)):
+            # A separately cited, explicitly named document is outside this target.
+            continue
+        bound_date_proved = any(approved_publication_date(matching[number]) == approved
+            and not any(_retrieval_dates(facts, matching[number], public=True))
+            for number in claim.bound if number in matching)
+        if claim.subject == "unknown":
+            if not publication_claim_is_supported(claim.date, approved) or not bound_date_proved:
+                codes.add("chat_publication_date_subject_unverified")
+        elif not claim.date or not bound_date_proved:
+            codes.add("chat_publication_date_unverified")
+        elif not publication_claim_is_supported(claim.date, approved):
+            codes.add("chat_publication_date_differs")
+    return [{"code": code, "entity": list(key), "field": "publication_date"} for code in sorted(codes)]
+
+
+def _meeting_source_urls(event):
+    return {url for url in (event.get("checked_source_url"), *(event.get("source_urls") or ()),
+        *(item.get("source_url") for item in event.get("sources", ()))) if url}
+
+
+def _article_context_date_sha256(record):
+    from .wiki import public_article_dates
+
+    metadata = public_article_dates(record.get("date_metadata") or record)
+    return digest({field: metadata.get(field) for field in (
+        "content_date", "content_date_basis", "content_date_precision", "content_date_authority", "content_date_normalization",
+        "source_dates")})
+
+
+def _article_change_note_matches(facts, citation):
+    actual = (citation.get("date_metadata") or citation).get("change_note")
+    return actual is None or actual == (facts.get("content_update") or {}).get("change_note")
+
+
+def _chat_publication_sources(query, documents, target, date_sections, dates_page):
+    from agentic_wiki.article_citations import PublicationSource, meeting_publication_source
+    from .meeting_sections import approved_meeting_answer_fields
+    from agentic_wiki.wiki_agent import (
+        REGISTRY_RUNTIME_PATH_RE, _approved_pdf_observation_summary, _approved_registry_article_summary,
+    )
+
+    approved = {(page, row["serving_candidate_sha256"]): row["retrieval_facts"] for row in target["entities"]
+        if row["present"] and row["entity_kind"] in {"article", "pdf_article"} for page in row["pages"]}
+    approved_events = {(*row["serving_entity"], row["serving_candidate_sha256"]): row["retrieval_facts"]
+        for row in target["entities"] if row["present"] and row["entity_kind"] in {"meeting", "pdf_meeting"}
+        and row["retrieval_facts"].get("verification_status") == "verified"}
+    meeting_context = {tuple(row["reference"]): row for row in target.get("meeting_context", ())}
+    article_context = {(row["page"], row["reference"][2]): row for row in target.get("article_context", ())}
+    sources, contextual_sources = {}, {}
+    for citation in query["citations"]:
+        number = citation.get("index")
+        document = documents.get(citation.get("document_id"), {})
+        page = document.get("page")
+        candidate = citation.get("candidate_sha256") or citation.get("published_candidate_sha256")
+        markdown = document.get("markdown")
+        excerpt = citation.get("excerpt")
+        if type(number) is not int or number < 1:
+            continue
+        if citation.get("url") or citation.get("source_urls") or (page and markdown):
+            sources[str(number)] = PublicationSource("", (None, None), None)
+        event_key = (citation.get("entity_kind"), citation.get("entity_id"), candidate)
+        event, peer = approved_events.get(event_key), meeting_context.get(event_key)
+        if event or peer:
+            if (page != DATES_WIKI_PAGE or not excerpt or excerpt != date_sections.get(event_key)
+                    or markdown != dates_page
+                    or citation.get("published_candidate_sha256") not in {None, candidate}
+                    or document.get("role", "current") != "current" or document.get("complete") is False):
+                continue
+            heading, *section_fields = excerpt.splitlines()
+            if event:
+                title, event_id = event["name"], event.get("event_id")
+                fields = approved_meeting_answer_fields(event)
+                url_hashes = {_sha(url) for url in _meeting_source_urls(event)}
+            else:
+                title, event_id = heading.removeprefix("## "), peer["event_id"]
+                fields = tuple(section_fields[:peer["field_count"]])
+                if digest(fields) != peer["fields_sha256"]:
+                    continue
+                url_hashes = set(peer["source_url_sha256"])
+            if citation.get("heading") == "meeting" and citation.get("meeting_id") in {event_key[1], event_id}:
+                if not citation.get("url") or _sha(citation["url"]) not in url_hashes:
+                    continue
+            elif citation.get("heading") == "wiki" and citation.get("path") == citation.get("document_id"):
+                if not set(fields) <= set(section_fields):
+                    continue
+                fields = tuple(section_fields)
+            else:
+                continue
+            scope = sources if event else contextual_sources
+            scope[str(number)] = meeting_publication_source(title, event_key[1], candidate, fields)
+            continue
+        if not excerpt or not markdown or excerpt not in markdown or not (heading := re.match(r"#\s+([^\n]+)", markdown)):
+            continue
+        frozen_markdown = target["pages"].get(page)
+        if (page, candidate) in approved and markdown == _retrieval_page(page, frozen_markdown):
+            facts = _retrieval_page_facts(approved[page, candidate], page, frozen_markdown)
+            if _article_change_note_matches(facts, citation) and not any(_retrieval_dates(facts, citation, public=True)):
+                summary = (_approved_registry_article_summary(markdown) if page.startswith("article-")
+                    else _approved_pdf_observation_summary(markdown))
+                sources[str(number)] = publication_source(citation, heading[1], summary)
+        elif page and page not in target["pages"] and candidate and candidate == citation.get("published_candidate_sha256"):
+            # Captured titles can disambiguate a separate claim without supplying approved date evidence.
+            sources[str(number)] = PublicationSource(heading[1], (None, None), None)
+            if ((proof := article_context.get((page, candidate))) and REGISTRY_RUNTIME_PATH_RE.fullmatch(page)
+                    and citation.get("heading") == "wiki" and citation.get("path") == citation.get("document_id") == f"wiki/{page}"
+                    and document.get("role", "current") == "current" and document.get("complete") is not False
+                    and (not proof.get("page_sha256") or _sha(markdown) == proof["page_sha256"])):
+                # Only approve facts matching this peer's own frozen public projection.
+                summary = (_approved_registry_article_summary(markdown) if page.startswith("article-")
+                    else _approved_pdf_observation_summary(markdown))
+                if (_sha(summary) == proof["summary_sha256"] and _article_context_date_sha256(citation) == proof["date_sha256"]
+                        and approved_publication_date(citation) == proof["publication_date"]):
+                    source = publication_source(citation, heading[1], summary)
+                    if not source.change_note or _sha(source.change_note) == proof.get("change_note_sha256"):
+                        contextual_sources[str(number)] = source
+    return sources, contextual_sources
 
 
 def _hit_target(entities, identity, requested):
@@ -431,6 +835,75 @@ def _calendar_records(items):
         for identity, rows in groups.items()}
 
 
+def _article_context_proofs(reader, records, permitted, selected):
+    from agentic_wiki.wiki_agent import _approved_pdf_observation_summary, _strip_markdown
+    from .wiki import _registry_source_observation_pages, registry_article_version_summary, wiki_content_date_metadata
+
+    peers = {key: candidate for key, snapshot in permitted.items()
+        if key[0] in {"article", "pdf_article"} and key not in selected
+        and (candidate := snapshot.get("_approved_candidate_sha256"))}
+    proofs = []
+    for (kind, identity), candidate in peers.items():
+        if kind != "article" or not (article := records.get((kind, identity))):
+            continue
+        if article.get("document_kind") != "article" or not article.get("publication_eligible"):
+            continue
+        summary = article.get("summary") or registry_article_version_summary(article) or ""
+        dates = wiki_content_date_metadata(article)
+        proof = {"page": f"article-{identity}.md", "reference": [kind, identity, candidate],
+            "summary_sha256": _sha(_strip_markdown(summary)), "date_sha256": _article_context_date_sha256(dates),
+            "publication_date": approved_publication_date(dates)}
+        if note := dates.get("change_note"):
+            proof["change_note_sha256"] = _sha(note)
+        proofs.append(proof)
+    pdf_candidates = {candidate: identity for (kind, identity), candidate in peers.items() if kind == "pdf_article"}
+    if pdf_candidates:
+        # Use the existing PDF page projection to preserve exact occurrence identity and date scope.
+        for page, markdown in _registry_source_observation_pages(reader.pdf_articles_all(include_linked=False), reader=reader).items():
+            facts = _pdf_observation_date_metadata(page, markdown)
+            candidate = facts.get("published_candidate_sha256")
+            if identity := pdf_candidates.get(candidate):
+                visible = _retrieval_page(page, markdown)
+                proofs.append({"page": page, "reference": ["pdf_article", identity, candidate],
+                    "page_sha256": _sha(visible), "summary_sha256": _sha(_approved_pdf_observation_summary(visible)),
+                    "date_sha256": _article_context_date_sha256(facts),
+                    "publication_date": approved_publication_date(facts)})
+    return sorted(proofs, key=lambda row: row["page"])
+
+
+def _meeting_context_proofs(records, permitted):
+    from .meeting_sections import approved_meeting_answer_fields
+
+    proofs = []
+    for (kind, _), event in records.items():
+        if kind != "meeting" or event.get("verification_status") != "verified":
+            continue
+        reference = event.get("record_reference") or {}
+        identity = (reference.get("entity_kind"), reference.get("entity_id"))
+        candidate = reference.get("candidate_sha256")
+        if (identity[0] not in {"meeting", "pdf_meeting"} or not candidate
+                or identity[1] != (event.get("pdf_event_id") or event.get("event_id"))
+                or candidate != permitted.get(identity, {}).get("_approved_candidate_sha256")):
+            continue
+        fields = approved_meeting_answer_fields(event)
+        if fields:
+            proofs.append({"reference": [*identity, candidate], "event_id": event.get("event_id"),
+                "field_count": len(fields), "fields_sha256": digest(fields),
+                "source_url_sha256": sorted(_sha(url) for url in _meeting_source_urls(event))})
+    return sorted(proofs, key=lambda row: row["reference"])
+
+
+def _captured_dates_context(target, documents):
+    """Recover the exact approved Dates page that was frozen as context only."""
+    if not (expected := target.get("meeting_context_page_sha256")):
+        return ""
+    pages = [row["markdown"] for row in documents.values()
+        if row.get("page") == DATES_WIKI_PAGE and row.get("role", "current") == "current"
+        and row.get("complete") is not False and isinstance(row.get("markdown"), str)
+        and _sha(row["markdown"]) == expected]
+    return pages[0] if len(pages) == 1 else ""
+
+
 def _pages(reader, records):
     from .wiki import render_registry_page
     names = {"registry-meetings.md"} if any(key[0] in {"meeting", "pdf_meeting"} for key in records) else set()
@@ -504,11 +977,25 @@ def freeze_target(database, selection=None):
         reader.public = True
         with reader.public_snapshot(direct=True, source_connection=connection):
             records = _records(reader)
+            from .list_projection import article_card_sources
+            article_cards = [
+                (("article" if original else "pdf_article", merged["article_id"]), merged)
+                for _, original, _, merged in article_card_sources(
+                    reader.approved_article_cards_all(), reader.pdf_articles_all(include_linked=True))
+                if not merged.get("is_activity")
+            ]
             permitted = reader._public_candidates(*ENTITY_TABLES)
             from .identity import approved_aliases
             aliases = approved_aliases(permitted)
             scope_keys = {aliases.get(key, key) for key in keys}
             pages = _pages(reader, {key: value for key, value in records.items() if key in scope_keys})
+            article_context = _article_context_proofs(reader, records, permitted, scope_keys) if selection is not None else []
+            meeting_context = _meeting_context_proofs(records, permitted) if selection is not None else []
+            meeting_context_page_sha256 = None
+            if meeting_context and DATES_WIKI_PAGE not in pages:
+                from .wiki import render_registry_page
+                if context_page := render_registry_page(database, DATES_WIKI_PAGE, reader=reader):
+                    meeting_context_page_sha256 = _sha(context_page)
             absent_pages = set()
             for entry, key in zip(entries, keys):
                 original_state = states.get(key, {})
@@ -568,13 +1055,26 @@ def freeze_target(database, selection=None):
                         ownership = {row[0]: serving_key[1] for row in expected}
                         retrieval_facts = content_facts(owner)
                 serving_sha = (retrieval_facts or {}).get("published_candidate_sha256") or published
+                if serving_key[0] in {"meeting", "pdf_meeting"}:
+                    serving_sha = permitted.get(serving_key, {}).get("_approved_candidate_sha256")
+                    # PDF report rows retain original observations. Retrieval uses the same
+                    # approved effective event and identity as the signed Dates section.
+                    effective = records.get(("meeting", serving_key[1])) or {}
+                    reference = effective.get("record_reference") or {}
+                    if serving_sha and (reference.get("entity_kind"), reference.get("entity_id"),
+                            reference.get("candidate_sha256")) == (*serving_key, serving_sha):
+                        retrieval_facts = content_facts(effective)
                 serving_snapshot = snapshot
                 if serving_sha and serving_sha != published:
                     serving_row = connection.execute("SELECT snapshot_json FROM registry_candidates WHERE candidate_sha256=?", (serving_sha,)).fetchone()
                     serving_snapshot = json.loads(serving_row[0]) if serving_row else None
-                    if serving_snapshot is None or digest(serving_snapshot) != serving_sha:
+                    if (serving_snapshot is None or digest(serving_snapshot) != serving_sha
+                            or serving_key[0] in {"meeting", "pdf_meeting"}
+                            and (serving_snapshot.get("entity_kind"), serving_snapshot.get("entity_id")) != serving_key):
                         raise ValueError("canonical serving snapshot hash differs")
-                serving_projection = projection if serving_sha == published else review_projection(serving_snapshot)
+                if not serving_sha:
+                    serving_snapshot = None
+                serving_projection = review_projection(serving_snapshot) if serving_snapshot is not snapshot and serving_snapshot else projection
                 if disposition == "held" and published is None and facts is None:
                     if key[0] == "article":
                         absent_pages.add(f"article-{key[1]}.md")
@@ -628,7 +1128,7 @@ def freeze_target(database, selection=None):
                         "human_article_dates", "article_publication_date_only", "article_date_fields_only"} else "approved_scope_only",
                     "receipt_references": reviews,
                     "original_receipt_references": _approval_references(connection, original_state.get("published_candidate_sha256")),
-                    "serving_receipt_references": _approval_references(connection, (retrieval_facts or {}).get("published_candidate_sha256")),
+                    "serving_receipt_references": _approval_references(connection, serving_sha),
                     "snapshot_sha256": digest(snapshot) if snapshot else None})
             display = observe_local_display(connection)
     from .read_api import sort_articles_by_publication_date
@@ -637,7 +1137,12 @@ def freeze_target(database, selection=None):
     public_articles = {key: value for key, value in records.items() if key[0] in {"article", "pdf_article"}
         and not (key[0] == "pdf_article" and ("article", value.get("core_article_id") or value.get("canonical_display_article_id")) in records)}
     ordered = sort_articles_by_publication_date([{**public_articles[key], "_acceptance_key": list(key)} for key in sorted(public_articles)])
-    public_order = [row["_acceptance_key"] for row in ordered]
+    wiki_order = [row["_acceptance_key"] for row in ordered]
+    # The HTTP Articles list excludes activities. Its sort includes the legacy date fallbacks.
+    article_cards.sort(key=lambda pair: pair[0][1])
+    article_cards.sort(key=lambda pair: pair[1].get("content_date") or pair[1].get("publication_date")
+        or (pair[1].get("collected_at") or "")[:10], reverse=True)
+    public_order = [list(key) for key, _ in article_cards]
     unselected = [{"entity_kind": kind, "entity_id": identity,
         "publication_state": "published" if state.get("published_candidate_sha256") else "unpublished",
         "published_candidate_sha256": state.get("published_candidate_sha256"),
@@ -655,8 +1160,12 @@ def freeze_target(database, selection=None):
     return {"schema_version": "registry-acceptance-target.v1", "registry_revision": revision, "_database": str(database),
         "frozen_at": _stamp(), "entities": entities, "pages": pages,
         "absent_pages": sorted(absent_pages - pages.keys()),
-        "article_order": [key for key in public_order if tuple(key) in selected],
-        "public_article_order": public_order,
+        "article_context": article_context, "meeting_context": meeting_context,
+        "meeting_context_page_sha256": meeting_context_page_sha256,
+        "article_order": [key for key in wiki_order if tuple(key) in selected],
+        "public_article_order": wiki_order,
+        "display_article_order": [key for key in public_order if tuple(key) in selected],
+        "public_display_article_order": public_order,
         "publication": publication, "local_display": display}
 
 
@@ -664,7 +1173,7 @@ def observe_local_display(connection):
     """Read stored DTOs directly; display_snapshot opens rw and is unsuitable here."""
     from .display import DisplayReader
     try:
-        display = DisplayReader(connection)
+        display = DisplayReader(connection, require_current=True)
         records = []
         for row in connection.execute("SELECT kind,identity,dto FROM display_details ORDER BY kind,identity"):
             records.append({"entity_kind": row[0], "entity_id": row[1], "payload": json.loads(row[2])})
@@ -687,7 +1196,7 @@ def observe_local_display(connection):
         return {"status": "unverified", "reason": "stored_display_unavailable"}
 
 
-def _compare_records(target, records):
+def _compare_records(target, records, *, public=False):
     gaps, actual, bodies = [], {}, {}
     for item in records:
         if item.get("role", "current") != "current":
@@ -709,6 +1218,9 @@ def _compare_records(target, records):
     for entity in target["entities"]:
         key = (entity["entity_kind"], entity["entity_id"])
         expected, observed = entity["facts"], actual.get(tuple(entity["public_entity"]))
+        if public and expected is not None and entity["public_entity"][0] in {"article", "pdf_article"}:
+            from .wiki import public_http_article_dates
+            expected = content_facts(public_http_article_dates(expected))
         fields = sorted(field for field in set(expected or {}) | set(observed or {})
             if (expected or {}).get(field) != (observed or {}).get(field))
         if (expected is None) != (observed is None):
@@ -745,13 +1257,15 @@ def _validate_capture(capture):
         "artifact_name": path.name}
 
 
-def _article_sort_gaps(target, observed):
-    if not target["article_order"]:
+def _article_sort_gaps(target, observed, surface):
+    wiki = surface == "wiki_export"
+    selected = target["article_order"] if wiki else target["display_article_order"]
+    if not selected:
         return []
     order = observed.get("article_order")
     if not isinstance(order, list) or not all(isinstance(row, list) and len(row) == 2 for row in order):
         return [{"code": "article_sort_order_not_observed"}]
-    expected = [tuple(row) for row in target["public_article_order"]]
+    expected = [tuple(row) for row in (target["public_article_order"] if wiki else target["public_display_article_order"])]
     actual = [tuple(row) for row in order]
     records = [row for row in observed.get("records", []) if row.get("role", "current") == "current"]
     totals = observed.get("record_totals") or {}
@@ -761,17 +1275,26 @@ def _article_sort_gaps(target, observed):
             continue
         key = (row["entity_kind"], row["entity_id"])
         owner = row["payload"].get("core_article_id") or row["payload"].get("canonical_display_article_id")
-        if key[0] == "pdf_article" and ("article", owner) in expected:
+        if key[0] == "pdf_article" and key not in expected and ("article", owner) in expected:
             key = ("article", owner)
+        if not wiki and key not in expected and row["payload"].get("is_activity"):
+            continue
         keys.add(key)
     if (len(actual) != len(expected) or len(set(actual)) != len(actual) or set(actual) != set(expected)
             or keys != set(expected) or any(type(totals.get(kind)) is not int
                 or totals[kind] != sum(row["entity_kind"] == kind for row in records) for kind in ("article", "pdf_article"))):
         return [{"code": "article_sort_inventory_incomplete"}]
     # Check each selected position, without accepting/rejecting unrelated rows' mutual order.
-    if any(set(expected[:expected.index(tuple(key))]) != set(actual[:actual.index(tuple(key))]) for key in target["article_order"]):
+    if any(set(expected[:expected.index(tuple(key))]) != set(actual[:actual.index(tuple(key))]) for key in selected):
         return [{"code": "article_sort_order_differs"}]
     return []
+
+
+def _retrieval_page(page, content):
+    if content is not None and Path(page).name.startswith(("article-", "pdf-article-", "registry-source-observation-")):
+        from .wiki import public_article_markdown
+        return public_article_markdown(content, strip_metadata=True)
+    return content
 
 
 def check_surface(target, surface, capture=None):
@@ -785,7 +1308,7 @@ def check_surface(target, surface, capture=None):
     try:
         observed, reference = _validate_capture(capture)
         retrieval = surface in {"rag", "chat"}
-        gaps, comparisons = ([], []) if retrieval else _compare_records(target, observed.get("records", []))
+        gaps, comparisons = ([], []) if retrieval else _compare_records(target, observed.get("records", []), public=surface == "display_api")
         activation = observed.get("activation") or {}
         missing = []
         if not any(entity["present"] for entity in target["entities"]):
@@ -841,7 +1364,7 @@ def check_surface(target, surface, capture=None):
             if not pdf_ids <= set(manifest.get("pdf_occurrence_ids", [])) or not calendar_ids <= set(manifest.get("pdf_calendar_occurrence_ids", [])):
                 gaps.append({"code": "wiki_manifest_pdf_occurrences_missing"})
         if surface in {"display_api", "wiki_export"}:
-            gaps.extend(_article_sort_gaps(target, observed))
+            gaps.extend(_article_sort_gaps(target, observed, surface))
         if retrieval:
             queries = observed.get("queries") or []
             documents = observed.get("documents") or {}
@@ -852,6 +1375,7 @@ def check_surface(target, surface, capture=None):
                     gaps.append({"code": "held_current_page_present", "page": document["page"]})
             # Shared pages can expose held facts even when every query hits another page.
             for page, content in target["pages"].items():
+                content = _retrieval_page(page, content)
                 current = [row for row in documents.values() if row.get("page") == page and row.get("role", "current") == "current"]
                 if not current or any(not isinstance(row.get("markdown"), str) or row.get("complete") is False for row in current):
                     gaps.append({"code": "corpus_current_page_not_fully_observed", "page": page})
@@ -875,6 +1399,11 @@ def check_surface(target, surface, capture=None):
                 if entity["entity_kind"] == "article" and any(row.get("page") == f"article-{entity['entity_id']}.md"
                         and row.get("role", "current") == "current" for row in documents.values()):
                     gaps.append({"code": "presence_differs", "entity": list(key)})
+            dates_page = target["pages"].get(DATES_WIKI_PAGE, "")
+            if not dates_page and surface == "chat":
+                dates_page = _captured_dates_context(target, documents)
+            date_sections = {(reference["entity_kind"], reference["entity_id"], reference["published_candidate_sha256"]): body
+                for _, body, reference in meeting_wiki_sections(dates_page) if reference}
             for query in queries:
                 if (not query.get("query") or query.get("status") in {"unavailable", "unqueryable", "failed"}
                         or not (isinstance(query.get("hits"), list) or isinstance(query.get("answer"), str))):
@@ -892,6 +1421,7 @@ def check_surface(target, surface, capture=None):
                     continue
                 if surface == "chat" and (not query.get("answer") or not query.get("citations")):
                     continue
+                chat_sources = None
                 off_target_hits = {index for index, hit in enumerate(query["hits"])
                     if (page := documents.get(hit.get("document_id"), {}).get("page")) and page not in target["pages"]
                     and _hit_target(target["entities"], (hit.get("entity_kind"), hit.get("entity_id")), requested_key) is None}
@@ -907,6 +1437,7 @@ def check_surface(target, surface, capture=None):
                     document = documents.get(hit.get("document_id"), {})
                     page = document.get("page")
                     expected_markdown = target["pages"].get(page)
+                    expected_markdown = _retrieval_page(page, expected_markdown)
                     if document.get("role", "current") != "current" or document.get("complete") is False:
                         missing.append("retrieved_current_document_missing")
                         unknown_targets.update({requested_key} if requested_key in expected_targets else expected_targets)
@@ -944,11 +1475,65 @@ def check_surface(target, surface, capture=None):
                         unknown_targets.add(key)
                         continue
                     event_facts = entity["retrieval_facts"].get("event_id") is not None
+                    excerpt = hit.get("excerpt")
+                    if not excerpt or excerpt not in expected_markdown or not hit.get("document_id"):
+                        missing.append("retrieved_current_text_missing")
+                        continue
+                    event_title = None
+                    if page == DATES_WIKI_PAGE and event_facts:
+                        section_key = (*entity["serving_entity"], current_sha)
+                        section = date_sections.get(section_key, "")
+                        if not all((hit.get("entity_kind"), hit.get("entity_id"))):
+                            missing.append("retrieved_identity_unverified")
+                            unknown_targets.add(key)
+                            continue
+                        if ((hit["entity_kind"], hit["entity_id"]) != section_key[:2]
+                                or excerpt not in section
+                                or sum(excerpt in section for section in date_sections.values()) != 1):
+                            gaps.append({"code": "retrieved_current_text_missing", "entity": list(key)})
+                            continue
+                        event_title = section.split("\n", 1)[0].removeprefix("## ")
                     answer_date_missing, answer_date_mismatched = [], []
                     answer = query.get("answer", "")
-                    native_index = None
+                    cited_claims = None
+                    date_citations = []
                     if surface == "chat":
-                        answer, native_index = _answer_for_hit(answer, hit, document, index + 1)
+                        cited = [citation for citation in query["citations"] if citation.get("document_id") == hit["document_id"]
+                            and (citation.get("candidate_sha256") or citation.get("published_candidate_sha256")) == hit["candidate_sha256"]
+                            and citation.get("excerpt") == excerpt
+                            and (page != DATES_WIKI_PAGE or (citation.get("entity_kind"), citation.get("entity_id")) == tuple(entity["serving_entity"]))]
+                        if key[0] in {"article", "pdf_article"}:
+                            date_citations = cited
+                        if event_title and cited:
+                            source_indices = {citation["index"] for citation in cited
+                                if type(citation.get("index")) is int and citation["index"] > 0}
+                            if not source_indices and capture["evidence_kind"] == "captured":
+                                missing.append("chat_current_citation_index_unverified")
+                                unknown_targets.add(key)
+                                continue
+                            if source_indices:
+                                # Search order can differ from the actual answer's source numbers.
+                                answer = "\n".join(_answer_for_hit(answer, {**hit, "index": source_index}, document,
+                                    index + 1, event_title=event_title)[0] for source_index in sorted(source_indices))
+                            else:
+                                answer, _ = _answer_for_hit(answer, hit, document, index + 1, event_title=event_title)
+                        elif (native_summary := _native_pdf_summary_answer(answer, hit, document)) is not None:
+                            answer, source_indices = native_summary
+                            cited_claims = dict.fromkeys(source_indices, answer)
+                        else:
+                            answer, native_index = _answer_for_hit(answer, hit, document, index + 1)
+                            if native_index is not None:
+                                cited = [citation for citation in cited if citation.get("index") in {None, native_index}]
+                            elif key[0] == "pdf_article":
+                                requirements = entity["query_requirements"]
+                                cited_claims = {number: claim for number, claim in cited_article_claims(answer).items()
+                                    if any(_answer_covers(claim, sentence) for required in requirements
+                                        for sentence in _claim_sentences(required["text"]))
+                                    or any(_quantitative_paraphrase(claim, entity["retrieval_facts"], required)
+                                        for required in requirements)}
+                        if cited_claims is not None:
+                            cited = [citation for citation in cited if type(citation.get("index")) is int
+                                and str(citation["index"]) in cited_claims]
                     answer_denied = surface == "chat" and _referenced_denial(query["answer"], " ".join(row["text"] for row in entity["query_requirements"]))
                     if answer_denied:
                         gaps.append({"code": "chat_approved_claim_denied", "entity": list(key)})
@@ -956,7 +1541,24 @@ def check_surface(target, surface, capture=None):
                         answer_date_missing, answer_date_mismatched = _event_date_evidence(entity["retrieval_facts"], {"excerpt": answer})
                         if answer_date_mismatched:
                             gaps.append({"code": "chat_event_date_facts_differs", "entity": list(key), "fields": answer_date_mismatched})
-                    date_missing, date_mismatched = _retrieval_dates(entity["retrieval_facts"], hit)
+                    date_facts = _retrieval_page_facts(entity["retrieval_facts"], page, target["pages"].get(page))
+                    approved_event_answer = (surface == "chat" and event_title and cited
+                        and date_facts.get("verification_status") == "verified"
+                        and (is_approved_publication_answer(query["answer"]) or (
+                            has_approved_meeting_details(date_facts)
+                            and any(citation.get("heading") in {"meeting", "wiki"} for citation in cited))))
+                    if (date_citations or approved_event_answer) and chat_sources is None:
+                        chat_sources, context_sources = _chat_publication_sources(query, documents, target, date_sections, dates_page)
+                    if approved_event_answer:
+                        event_numbers = {str(citation["index"]) for citation in cited
+                            if type(citation.get("index")) is int}
+                        if not covers_approved_event_evidence(query["answer"], chat_sources | context_sources, event_numbers):
+                            gaps.append({"code": "chat_approved_event_fields_differ", "entity": list(key)})
+                    if date_citations:
+                        gaps.extend(_publication_claim_gaps(query["answer"], date_citations, date_facts, key,
+                            expected_markdown, query["query"], chat_sources | context_sources))
+                    date_missing, date_mismatched = _retrieval_dates(date_facts, hit,
+                        public=not isinstance(hit.get("date_metadata"), dict))
                     if date_mismatched:
                         gaps.append({"code": "retrieval_date_metadata_differs", "entity": list(key), "fields": date_mismatched})
                         continue
@@ -964,19 +1566,11 @@ def check_surface(target, surface, capture=None):
                         gaps.append({"code": "retrieval_date_metadata_missing", "entity": list(key), "fields": date_missing})
                         unknown_targets.add(key)
                         continue
-                    excerpt = hit.get("excerpt")
-                    if not excerpt or excerpt not in expected_markdown or not hit.get("document_id"):
-                        missing.append("retrieved_current_text_missing")
-                        continue
                     if surface == "chat":
-                        cited = [citation for citation in query["citations"] if citation.get("document_id") == hit["document_id"]
-                            and citation.get("candidate_sha256") == hit["candidate_sha256"]
-                            and citation.get("excerpt") == excerpt
-                            and (native_index is None or citation.get("index") in {None, native_index})]
                         if not cited:
                             missing.append("chat_current_content_citation_missing")
                             continue
-                        citation_dates = [_retrieval_dates(entity["retrieval_facts"], citation) for citation in cited]
+                        citation_dates = [_retrieval_dates(date_facts, citation, public=True) for citation in cited]
                         mismatched = sorted({field for _, fields in citation_dates for field in fields})
                         if mismatched:
                             gaps.append({"code": "citation_date_metadata_differs", "entity": list(key), "fields": mismatched})
@@ -985,15 +1579,23 @@ def check_surface(target, surface, capture=None):
                             gaps.append({"code": "citation_date_metadata_missing", "entity": list(key)})
                             unknown_targets.add(key)
                             continue
+                        if cited_claims is not None:
+                            answer = "\n".join(cited_claims[str(citation["index"])]
+                                for citation, (fields, _) in zip(cited, citation_dates) if not fields)
                     for requirement in entity["query_requirements"]:
                         if requirement.get("field"):
                             content_coverage[key]["retrieved"].add(requirement["kind"])
                             if surface == "chat" and not answer_denied and requirement["field"] not in answer_date_missing + answer_date_mismatched:
                                 content_coverage[key]["answered"].add(requirement["kind"])
                             continue
-                        if _source_covers(excerpt, requirement["text"]):
+                        bound_notes = {approved_change_note_block(number, source) for citation in cited
+                            if (number := str(citation.get("index"))) in chat_sources
+                            and (source := chat_sources[number]).change_note == requirement["text"]
+                            } if surface == "chat" and requirement["kind"] == "change_note" and chat_sources else set()
+                        if bound_notes or _source_covers(excerpt, requirement["text"]):
                             content_coverage[key]["retrieved"].add(requirement["kind"])
                             if surface == "chat" and not answer_denied and (_answer_covers(answer, requirement["text"])
+                                    or bound_notes.intersection(block.strip() for block in query["answer"].split("\n\n"))
                                     or event_facts and requirement["text"] == entity["retrieval_facts"].get("name") and _source_covers(answer, requirement["text"])
                                     or _quantitative_paraphrase(answer, entity["retrieval_facts"], requirement)):
                                 content_coverage[key]["answered"].add(requirement["kind"])
@@ -1024,7 +1626,7 @@ def check_surface(target, surface, capture=None):
             "held_current_page_present", "chat_current_content_citation_missing", "retrieved_current_text_missing",
             "activation_state_differs", "current_entity_generation_candidate_differs", "current_entity_generation_content_differs",
             "retrieval_date_metadata_differs", "citation_date_metadata_differs", "approved_content_coverage_missing", "corpus_current_page_differs",
-            "chat_event_date_facts_differs", "chat_approved_claim_denied"}
+            "chat_event_date_facts_differs", "chat_approved_event_fields_differ", "chat_approved_claim_denied", "chat_publication_date_differs"}
             or gap["code"].startswith("targeted_current_query_missing:") for gap in gaps) else "unverified" if gaps else "fixture_match" if fixture else "pass"
         return {"status": status, "evidence_scope": "fixture_contract_only" if fixture else "captured_observation",
             "observed": reference, "actual_registry_revision": activation.get("registry_revision"),

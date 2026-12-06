@@ -3,6 +3,7 @@ import hashlib
 import json
 import sqlite3
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -104,7 +105,13 @@ def test_manual_scoped_facts_direct_projection_export_range_wiki(tmp_path):
     assert 'Reviewed launch' in wiki['registry-meetings.md']
     assert 'PRIVATE' not in '\n'.join(wiki.values())
     from climate_registry.range_reports import freeze_range_report
-    report=freeze_range_report(reader,tmp_path/'range',start_date='2026-09-01',end_date='2026-11-30')
+    report = freeze_range_report(
+        reader,
+        tmp_path / 'range',
+        start_date='2026-09-01',
+        end_date='2026-11-30',
+        generated_at=datetime(2026, 11, 12, tzinfo=timezone.utc),
+    )
     assert report['pdf_calendar']['records'][0]['end_date'] is None
     assert 'PRIVATE' not in json.dumps(report)
     assert digest(snapshot)==original

@@ -669,11 +669,20 @@ def store_acquisition_batch(database: str | Path, payload: Mapping[str, Any]) ->
 
     with _exclusive_database_lock(path):
         result = _store_acquisition_batch_locked(path, payload)
-        from .publication import stage_entities
+        from .publication import _identity_aliases, canonical_entity, stage_entities
         connection = _open_database(path, acquisition_writer=True)
         try:
             with connection:
-                stage_entities(connection)
+                article_ids = connection.execute(
+                    "SELECT DISTINCT article_id FROM acquisition_items WHERE batch_id=?",
+                    (result["batch_id"],),
+                ).fetchall()
+                if article_ids:
+                    # A replay can still contain IDs superseded by an approved alias.
+                    aliases = _identity_aliases(connection)
+                    entities = {canonical_entity(connection, "article", article_id,
+                                identity_aliases=aliases) for (article_id,) in article_ids}
+                    stage_entities(connection, entities=entities)
                 from .display import refresh_display
                 refresh_display(connection)
         finally:

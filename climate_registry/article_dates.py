@@ -21,6 +21,8 @@ _DATE = re.compile(r"\d{4}-\d\d-\d\d\Z")
 _MONTH = re.compile(r"\d{4}-\d\d\Z")
 _YEAR = re.compile(r"\d{4}\Z")
 _EVIDENCE_REQUIRED = ("source_system", "database", "table", "record_id", "source_url", "match_basis")
+_SOURCE_DATE_LABELS = {"updated_date": "Source updated date", "revision_date": "Source version revised date"}
+_SOURCE_DATE_BASES = {"source_" + field for field in _SOURCE_DATE_LABELS}
 
 
 class ArticleDateImportError(ValueError):
@@ -244,7 +246,7 @@ def _body_text(value):
     return " ".join("[leading-spaced-minus]" if match.lastgroup else match[0] for match in tokens)
 
 
-def validate_content_date_evidence(field, proof, *, article, current, version):
+def validate_content_date_evidence(field, proof, *, article, current, version, strict_ranges=True):
     """Validate a typed date against its exact retained article body."""
     expected_kind = {"publication_date": "published", "updated_date": "updated", "revision_date": "revision"}.get(field)
     if (not expected_kind or not isinstance(proof, dict) or proof.get("content_version_id") != version
@@ -256,7 +258,7 @@ def validate_content_date_evidence(field, proof, *, article, current, version):
         raise ValueError("source date must bind the current body, type, URL and literal source evidence")
     _collection_timestamp(proof["captured_at"])
     from .owner_checks import _dates
-    parsed = _dates(proof["text"])
+    parsed = _dates(proof["text"], strict=strict_ranges)
     precision = proof.get("source_date_precision", proof.get("date_precision"))
     expected = parsed["start_date"]
     if precision == "month" and proof.get("date_normalization") == "month_midpoint":
@@ -267,7 +269,7 @@ def validate_content_date_evidence(field, proof, *, article, current, version):
         raise ValueError("content update date differs from literal source date precision")
 
 
-def validate_content_update(snapshot):
+def validate_content_update(snapshot, *, strict_ranges=False):
     """Consume a complete, exact-candidate bundle; generation and semantic review stay upstream."""
     bundle = snapshot.get("derived_display", {}).get("content_update")
     if bundle is None:
@@ -349,11 +351,155 @@ def validate_content_update(snapshot):
     if not isinstance(date_evidence, dict) or set(date_evidence) - {"updated_date", "revision_date"}:
         raise ValueError("content update date evidence must be typed Updated or Revision")
     for field, proof in date_evidence.items():
-        validate_content_date_evidence(field, proof, article=article, current=current, version=version)
+        validate_content_date_evidence(field, proof, article=article, current=current, version=version, strict_ranges=strict_ranges)
     return bundle
 
 
+def _pdf_date_binding_matches(binding, occurrence):
+    if not binding or not occurrence:
+        return False
+    owner = occurrence.get("owner_agent_verification") or {}
+    return (owner.get("verification_status") == "verified"
+        and owner.get("review_id") == binding["owner_review_id"]
+        and occurrence["occurrence_id"] == binding["occurrence_id"]
+        and all(owner.get(key) == binding[key] for key in ("source_url", "final_url", "capture_sha256")))
+
+
+def pdf_article_publication_citation(article):
+    """Recover a legacy aggregate proof from its exact approved occurrence DTO."""
+    proof = article.get("publication_date_evidence") or {}
+    verification = article.get("publication_date_verification") or {}
+    if (not isinstance(proof, dict) or not isinstance(verification, dict)
+            or proof.get("table") != "registry_reviews" or not proof.get("record_id")
+            or proof["record_id"] != verification.get("review_id") or proof.get("source_binding")):
+        return article
+    matches = []
+    for row in article.get("occurrences", []):
+        local = row.get("publication_date_evidence") or {}
+        if not isinstance(local, dict):
+            continue
+        binding = local.get("source_binding") or {}
+        if (isinstance(binding, dict) and all(binding.get(field) for field in
+                ("occurrence_id", "source_url", "final_url", "capture_sha256", "owner_review_id",
+                    "source_revision_sha256", "packet_sha256"))
+                and _pdf_date_binding_matches(binding, row)
+                and row.get("publication_date") == article.get("publication_date")
+                and row.get("publication_date_verification") == verification
+                and {key: value for key, value in local.items() if key != "source_binding"} == proof):
+            matches.append(local)
+    if len(matches) != 1:
+        return article
+    result = {**article, "publication_date_evidence": matches[0]}
+    if (article.get("content_date_basis") == "publication_date"
+            and article.get("content_date") == article.get("publication_date")
+            and article.get("content_date_evidence") == proof):
+        result["content_date_evidence"] = matches[0]
+    return result
+
+
+def pdf_date_primary_occurrence(record):
+    """Pick the article's approved source within the occurrences being shown."""
+    from .owner_dates import PDF_SOURCE_DATES
+    context = record.get(PDF_SOURCE_DATES)
+    if context is None:
+        return None
+    verified = []
+    for row in record.get("occurrences", []):
+        owner = row.get("owner_agent_verification") or {}
+        if not row.get("metadata_only") and owner.get("verification_status") == "verified" and owner.get("review_id"):
+            if row["occurrence_id"] == context["primary_occurrence_id"]:
+                return row
+            verified.append(row)
+    return next(iter(verified), None)
+
+
+def _pdf_same_article_publication(record, context, primary):
+    if primary is None:
+        return {}
+    owner = primary["owner_agent_verification"]
+    same_article = []
+    for occurrence in record.get("occurrences", []):
+        dates = context["occurrences"].get(occurrence["occurrence_id"], {})
+        binding = (dates.get("publication_date_evidence") or {}).get("source_binding")
+        if (_pdf_date_binding_matches(binding, occurrence) and dates.get("publication_date")
+                and all(owner.get(key) == binding[key] for key in ("source_url", "final_url"))):
+            same_article.append(dates)
+    if not same_article:
+        return {}
+    # An effective correction may come from another occurrence of the same checked article.
+    active_review = (record.get("publication_date_verification") or {}).get("review_id")
+    dates = next((row for row in same_article
+        if active_review and row["publication_date_verification"].get("review_id") == active_review), None)
+    if dates is None:
+        from .acquisition_review import timestamp
+        dates = max(same_article, key=lambda row: (
+            timestamp(row["publication_date_verification"]["checked_at"]),
+            row["publication_date_verification"].get("review_id", "")))
+    return {key: dates[key] for key in ("publication_date", "publication_date_evidence", "publication_date_verification")}
+
+
+def pdf_date_fields_for_source(record, occurrence=None, *, source_only=False):
+    """Restrict reviewed date values to their approved PDF source occurrence."""
+    from .owner_dates import PDF_SOURCE_DATES, REVIEWED_COLLECTION
+    context = record.get(PDF_SOURCE_DATES)
+    if context is None:
+        return record
+    if occurrence is None:
+        occurrence = pdf_date_primary_occurrence(record)
+    dates = context["occurrences"].get(occurrence["occurrence_id"], {}) if occurrence else {}
+    scoped = dict(record)
+    for field in ("publication_date", "updated_date", "revision_date", REVIEWED_COLLECTION):
+        proof = record.get(field + "_evidence") or {}
+        if proof.get("authority") == "human_override" and not source_only:
+            continue
+        keys = (field, field + "_evidence", field + "_verification")
+        if _pdf_date_binding_matches((dates.get(field + "_evidence") or {}).get("source_binding"), occurrence):
+            for key in keys:
+                scoped.pop(key, None)
+                if key in dates:
+                    scoped[key] = dates[key]
+        elif field == REVIEWED_COLLECTION or source_only or proof.get("source_system") == "owner_agent" or (
+                not occurrence and field == "publication_date"):
+            for key in keys:
+                scoped.pop(key, None)
+            if field == "publication_date" and occurrence:
+                owner = occurrence.get("owner_agent_verification") or {}
+                if publication := owner.get("public_fields", {}).get(field):
+                    scoped.update(publication_date=publication, publication_date_evidence=owner.get("publication_date_evidence"))
+    if not source_only and (scoped.get("publication_date_evidence") or {}).get("authority") != "human_override":
+        scoped.update(_pdf_same_article_publication(record, context, occurrence))
+    if not source_only and occurrence is not None and len(record.get("occurrences", [])) > 1:
+        from .information_checks import approved_pdf_date_representative, pdf_occurrence_passage_key
+        key = pdf_occurrence_passage_key(occurrence)
+        duplicate = approved_pdf_date_representative(row for row in record["occurrences"]
+            if pdf_occurrence_passage_key(row) == key)
+        if duplicate and duplicate.get(REVIEWED_COLLECTION):
+            capture = context["occurrences"].get(duplicate["occurrence_id"], {})
+            evidence = capture.get(REVIEWED_COLLECTION + "_evidence") or {}
+            if capture.get(REVIEWED_COLLECTION) and _pdf_date_binding_matches(evidence.get("source_binding"), duplicate):
+                scoped.update({REVIEWED_COLLECTION: capture[REVIEWED_COLLECTION],
+                    REVIEWED_COLLECTION + "_evidence": evidence})
+    return scoped
+
+
+def pdf_occurrence_content_date(article, occurrence):
+    """Use the same date calculation for one independently checked PDF source."""
+    scoped = pdf_date_fields_for_source(article, occurrence, source_only=True)
+    if scoped is article:
+        return None
+    for key in ("first_collected_at", "collected_at", "available_content", "content_update", "manual_date_overrides"):
+        scoped.pop(key, None)
+    return scoped, _project_content_date(scoped, None, reviewed_pdf_source=True)
+
+
 def content_date_projection(record, snapshot=None):
+    if snapshot and snapshot.get("static_payload") and record.get("content_date_basis"):
+        return _project_content_date(record, snapshot)
+    scoped = pdf_date_fields_for_source(record)
+    return _project_content_date(scoped, snapshot, reviewed_pdf_source=scoped is not record)
+
+
+def _project_content_date(record, snapshot, *, reviewed_pdf_source=False):
     """One date contract for a reader's own complete approved version."""
     collected = [record.get("first_collected_at"), record.get("collected_at")]
     collected.extend(row.get("fetched_at") for row in
@@ -407,9 +553,23 @@ def content_date_projection(record, snapshot=None):
         if not bundle["date_evidence"] and not any(row[1] in {"updated_date", "revision_date"} for row in candidates):
             add(bundle["first_observed_at"][:10], "content_version_discovery", "Discovered update on",
                 {"first_observed_at": bundle["first_observed_at"], "content_version_id": bundle["content_version_id"]}, "trusted_observation")
+    if not candidates and reviewed_pdf_source:
+        for field, label in _SOURCE_DATE_LABELS.items():
+            verification = record.get(field + "_verification") or {}
+            proof = record.get(field + "_evidence") or {}
+            review_id = verification.get("review_id")
+            approved = review_id and proof.get("table") == "registry_reviews" and proof.get("record_id") == review_id
+            if (verification.get("review_scope") == "article_date_fields_only"
+                    and proof.get("source_system") == "owner_agent"
+                    and proof.get("date_kind") == field.removesuffix("_date")
+                    and (approved or verification.get("review_status") == "pending")):
+                add(record.get(field), "source_" + field, label, proof)
     if not candidates:
         if first_collected:
             add(first_collected[:10], "collection_time", "Collected on", {"collected_at": first_collected}, "collection_fallback")
+        elif reviewed_pdf_source and record.get("reviewed_collection_at"):
+            proof = record["reviewed_collection_at_evidence"]
+            add(record["reviewed_collection_at"][:10], "collection_time", "Collected on", proof, "collection_fallback")
     value, basis, label, evidence, authority = max(candidates, key=lambda row: (row[0], row[1] != "publication_date")) if candidates else (None, "unknown", "Date unknown", {}, "unknown")
     return {"content_date": value, "content_date_basis": basis, "content_date_label": label,
         **collection_fields,
@@ -424,8 +584,19 @@ def validate_exported_content_update(record):
     """Static consumers retain the exact approved bundle; no date/summary splice is accepted."""
     bundle = record.get("content_update")
     if bundle is None:
-        if record.get("content_date_basis") in {"updated_date", "revision_date", "content_version_discovery"}:
+        basis = record.get("content_date_basis")
+        if basis in {"updated_date", "revision_date", "content_version_discovery"}:
             raise ValueError("dynamic content date requires a complete approved content package")
+        from .owner_dates import PDF_SOURCE_DATES
+        if basis in _SOURCE_DATE_BASES or PDF_SOURCE_DATES in record:
+            expected = content_date_projection(record)
+            field = (basis or "").removeprefix("source_")
+            proof = record.get(field + "_evidence") or {}
+            verification = record.get(field + "_verification") or {}
+            if ((basis in _SOURCE_DATE_BASES and
+                    (not proof.get("record_id") or proof["record_id"] != verification.get("review_id")))
+                    or any(record.get(key) != expected[key] for key in expected if key.startswith("content_date"))):
+                raise ValueError("source page date does not match its independently approved date fields")
         return None
     version = record.get("content_version_id") or (record.get("content") or {}).get("content_version_id")
     source_only = isinstance(bundle, dict) and bundle.get("schema_version") == "article-content-update.source-explanation.v2"

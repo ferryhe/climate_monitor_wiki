@@ -520,6 +520,8 @@ def bind_content_scope(connection, snapshot):
     if snapshot.get("entity_kind") != "article":
         raise ValueError("content_update_requires_canonical_article_and_retained_body_versions")
     published_sha, published = _published(connection, snapshot)
+    if bundle and bundle != (published or {}).get("derived_display", {}).get("content_update"):
+        validate_content_update(snapshot, strict_ranges=True)
     display = snapshot.get("derived_display", {})
     if display.get("manual_date_overrides") or any((display.get(field + suffix) or {}).get("authority") == "human_override"
             for field in ("publication_date", "updated_date", "revision_date") for suffix in ("_evidence", "_verification")):
@@ -640,7 +642,10 @@ def validate_content_baselines(connection, snapshot, sha):
     elif (bundle or binding.get("capability") != "current_content_version_and_enrichment" or not _initial_summary(snapshot)
             or comparison != {"status": "not_applicable", "reason": "initial_content_publication"}):
         raise ValueError("initial scope comparison must be not_applicable")
-    published_sha, _ = _published(connection, snapshot)
+    published_sha, published = _published(connection, snapshot)
+    if (bundle and published_sha != sha
+            and bundle != (published or {}).get("derived_display", {}).get("content_update")):
+        validate_content_update(snapshot, strict_ranges=True)
     if published_sha not in {sha, binding["approval_inheritance_baseline"]["candidate_sha256"]}:
         raise ValueError("approval inheritance baseline mismatch; stage against current publication")
     baseline = binding["approval_inheritance_baseline"]
@@ -716,9 +721,12 @@ def review_projection(snapshot):
                         "source_url": entry["target"]["source_url"], "final_url": capture["final_url"],
                         "capture_sha256": capture["sha256"]})
     if overlay:
-        from .owner_dates import date_proposed_view
+        from .owner_dates import PDF_SOURCE_DATES, date_proposed_view
         proposed = date_proposed_view(snapshot)
         date_record = {**proposed.get("derived_display", {}), "article_id": snapshot["entity_id"]}
+        if PDF_SOURCE_DATES in date_record:
+            date_record["occurrences"] = [{**json.loads(row["occurrence_json"]), "occurrence_id": row["occurrence_id"]}
+                for row in proposed["tables"].get("pdf_intake_article_occurrences", [])]
     tables = snapshot.get("tables", {})
     assessments = []
     from .information_checks import attempt_identity, verified_packet_from_attempt

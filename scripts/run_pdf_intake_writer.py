@@ -52,10 +52,30 @@ def _pipeline() -> PdfIntakePipeline:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Process durable PDF and web activation batches.")
-    parser.add_argument("--once", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true")
+    mode.add_argument("--seal-prepared", type=Path, metavar="OUT")
+    mode.add_argument("--adopt-prepared", type=Path, metavar="SEAL")
+    parser.add_argument("--seal-sha256")
+    parser.add_argument("--expected-active-sha256")
+    parser.add_argument("--apply", action="store_true", help="Install and activate --adopt-prepared after validation")
     parser.add_argument("--poll-seconds", type=float, default=2.0)
     args = parser.parse_args()
+    if args.adopt_prepared and not (args.seal_sha256 and args.expected_active_sha256):
+        parser.error("--adopt-prepared requires --seal-sha256 and --expected-active-sha256")
+    if not args.adopt_prepared and (args.apply or args.seal_sha256 or args.expected_active_sha256):
+        parser.error("--apply and the expected SHA-256 options require --adopt-prepared")
     pipeline = _pipeline()
+    if args.seal_prepared:
+        from climate_registry.prepared_publication import seal_prepared
+        print(json.dumps(seal_prepared(pipeline, args.seal_prepared)))
+        return 0
+    if args.adopt_prepared:
+        from climate_registry.prepared_publication import install_prepared, load_seal
+        result = install_prepared(pipeline, load_seal(args.adopt_prepared, args.seal_sha256),
+                                  args.expected_active_sha256, apply=args.apply)
+        print(json.dumps(result))
+        return 0 if result.get("chat_ready") or not args.apply else 1
     while True:
         from climate_registry.pdf_author import advance
         # Dispatch/reconcile outside intake-writer; children own their model waits.

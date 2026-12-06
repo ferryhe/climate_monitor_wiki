@@ -555,6 +555,33 @@ def test_approved_alias_routes_later_capture_into_same_canonical_identity(tmp_pa
         assert db.execute("SELECT article_id,canonical_url FROM articles ORDER BY article_id").fetchall() == [("good", "https://example.org/good"), ("unchecked", "https://example.org/unchecked")]
 
 
+
+def test_acquisition_replay_stages_the_approved_canonical_article(tmp_path):
+    from climate_registry.acquisition import load_acquisition_batch, store_acquisition_batch
+    from test_issue112_acquisition import _batch, _item
+
+    database = _seed(tmp_path, acquisition_source=True)
+    item = _item("https://example.org/unchecked", discovery_kind="site",
+                 discovery_ref="original-location", discovery_search_ref=None,
+                 body="Title unchecked. Summary unchecked. Same climate report landing and download.")
+    batch = _batch([item], searches=[], search_decision={"status": "no_search", "reason": "site-only"})
+    store_acquisition_batch(database, batch)
+    _merge_identity(database, tmp_path, [("article", "unchecked")])
+    statement = """SELECT entity_id,latest_candidate_sha256,published_candidate_sha256,is_visible
+        FROM registry_publication WHERE entity_kind='article' ORDER BY entity_id"""
+    with sqlite3.connect(database) as db:
+        assert canonical_entity(db, "article", "unchecked") == ("article", "good")
+        before = db.execute(statement).fetchall()
+        db.execute("UPDATE articles SET last_seen='2026-10-26' WHERE article_id='good'")
+
+    assert store_acquisition_batch(database, batch)["new_article_count"] == 0
+    assert load_acquisition_batch(database, batch["batch_id"])["items"][0]["article_id"] == "unchecked"
+    with sqlite3.connect(database) as db:
+        after = db.execute(statement).fetchall()
+    assert [row[0] for row, old in zip(after, before, strict=True) if row != old] == ["good"]
+    assert [(row[0], *row[2:]) for row in after] == [(row[0], *row[2:]) for row in before]
+
+
 @pytest.mark.parametrize("stale", [False, True])
 def test_existing_prepare_owner_routes_exact_disposition_input_and_independent_item(tmp_path, stale):
     from climate_registry.owner_checks import prepare_owner_checks
@@ -1131,6 +1158,21 @@ def test_approved_dates_alias_merges_current_identity_and_retains_source_occurre
     for direct in (True, False):
         with reader.public_snapshot(direct=direct):
             check(reader)
+    from climate_registry import acceptance
+    from climate_registry.meeting_sections import DATES_WIKI_PAGE, meeting_wiki_sections
+    from climate_registry.publication import public_wiki_pages
+    from agentic_wiki.wiki_agent import WikiKnowledgeBase
+    page = public_wiki_pages(database, page=DATES_WIKI_PAGE)[DATES_WIKI_PAGE]
+    _, section, reference = meeting_wiki_sections(page)[0]
+    assert reference == {"entity_kind": "pdf_meeting", "entity_id": "target",
+        "published_candidate_sha256": staged["candidate_sha256"]}
+    inventory = acceptance.freeze_target(database)
+    source_inventory = next(row for row in inventory["entities"] if row["entity_kind"] == "pdf_meeting" and row["entity_id"] == "source")
+    assert source_inventory["present"] and source_inventory["serving_entity"] == ["pdf_meeting", "target"]
+    assert source_inventory["serving_candidate_sha256"] == staged["candidate_sha256"]
+    wiki = WikiKnowledgeBase(tmp_path/"wiki", tmp_path/"sources", approved_registry_snapshot=database)
+    hit = next(hit for hit in wiki.search(event["name"]) if hit.chunk.date_metadata == reference)
+    assert hit.chunk.markdown == section
     root = tmp_path/"static"; (root/"wiki").mkdir(parents=True)
     output = root/"wiki/public-registry.json"
     export_public_snapshot(database, output)

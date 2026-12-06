@@ -204,7 +204,7 @@ def published_snapshots(connection, kinds, entity_ids=None, *, candidate_cache=N
 
     if apply_policy:
         from .verification import evaluate_snapshot, canonical_target, permitted_view, review_context
-        reviews = review_context(connection)
+        reviews = review_context(connection, bound_snapshots={candidate_bindings[key]: value for key, value in snapshots.items()})
         verdicts = {key: evaluate_snapshot(value, reviews=reviews.get(candidate_bindings[key], ()), packet_cache=packet_cache,
             candidate_binding=candidate_bindings.get(key)) for key, value in snapshots.items()}
     # Alias identity is frozen in the approved candidate dependencies. Current
@@ -270,7 +270,12 @@ def published_snapshots(connection, kinds, entity_ids=None, *, candidate_cache=N
             if target and target_snapshot is None:
                 target_snapshot = published_snapshots(connection, (target[0],), entity_ids={target[0]: [target[1]]},
                     candidate_cache=candidate_cache, apply_policy=False, include_hidden=include_hidden).get(target)
-            target_verdict = verdicts.get(target) or (evaluate_snapshot(target_snapshot, reviews=reviews.get(digest(target_snapshot), ()), packet_cache=packet_cache, candidate_binding=digest(target_snapshot)) if target_snapshot else None)
+            target_verdict = verdicts.get(target)
+            if target_snapshot is not None and target_verdict is None:
+                sha = digest(target_snapshot)
+                target_reviews = review_context(connection, bound_snapshots={sha: target_snapshot})
+                target_verdict = evaluate_snapshot(target_snapshot, reviews=target_reviews.get(sha, ()),
+                    packet_cache=packet_cache, candidate_binding=sha)
             view = permitted_view(snapshot, verdicts[key], target_snapshot, target_verdict)
             if view is not None:
                 public_key = (view["entity_kind"], view["entity_id"])
@@ -633,6 +638,7 @@ def stage_snapshot(connection, snapshot, *, basis="pending", created_at=None, en
     if not explicit_content_scope and OVERLAY not in snapshot and snapshot["entity_kind"] == "article":
         from .enrichment_contract import bind_existing_content
         bind_existing_content(connection, snapshot)
+    strict_content_dates = False
     if OVERLAY not in snapshot and snapshot["entity_kind"] in {"article", "pdf_article"}:
         published = current_date_view(connection, snapshot["entity_kind"], snapshot["entity_id"])
         from .article_dates import validate_content_update
@@ -660,8 +666,10 @@ def stage_snapshot(connection, snapshot, *, basis="pending", created_at=None, en
                     display.pop(key, None)
                 display.update(inherited)
         carry_manual_dates(snapshot, decisions)
+        bundle = snapshot.get("derived_display", {}).get("content_update")
+        strict_content_dates = bool(bundle and bundle != published.get("derived_display", {}).get("content_update"))
     from .article_dates import validate_content_update
-    validate_content_update(snapshot)
+    validate_content_update(snapshot, strict_ranges=strict_content_dates)
     from .enrichment_contract import bind_content_scope
     bind_content_scope(connection, snapshot)
     return _store_snapshot(connection, snapshot, basis, created_at, identity_aliases=identity_aliases)
@@ -867,6 +875,19 @@ def _approve(connection, sha, receipt, *, status="pass", information_groups=None
         validate_publication(connection, snapshot, receipt)
         return _record_approval(connection, row, sha, status, receipt)
     if status in {"pass", "accepted_legacy"}:
+        for kind, table, scope, label in (
+            ("meeting", "meeting_check_attempts", "schedule_review_required", "a source schedule proposal"),
+            ("pdf_article", "article_check_attempts", "overview_review_required", "an official Overview proposal"),
+        ):
+            if snapshot["entity_kind"] != kind or not any(
+                    json.loads(attempt["packet_json"]).get(scope)
+                    for attempt in snapshot["tables"].get(table, [])):
+                continue
+            from .owner_checks import review_bindings, validate_review
+            if any(binding.get(scope) for binding in review_bindings(snapshot)):
+                if status != "pass":
+                    raise ValueError(label + " requires exact independent review")
+                validate_review(snapshot, receipt)
         if status == "accepted_legacy" and snapshot.get("enrichment_scope") and "publication_date_only" not in snapshot:
             raise ValueError("new enrichment scope requires a new exact review, not legacy acceptance")
         from .owner_dates import active_manual_dates, applicable_manual_dates
@@ -875,6 +896,7 @@ def _approve(connection, sha, receipt, *, status="pass", information_groups=None
         overlay_manifest = snapshot.get("publication_date_only", {}).get("manifest", {})
         if (incoming != active) and not overlay_manifest:
             raise ValueError("candidate has stale human date authorizations; stage against current publication")
+        strict_content_dates = False
         if not overlay_manifest and snapshot["entity_kind"] in {"article", "pdf_article"}:
             from .owner_dates import inherited_article_date, current_date_view
             current = current_date_view(connection, snapshot["entity_kind"], snapshot["entity_id"])
@@ -887,8 +909,10 @@ def _approve(connection, sha, receipt, *, status="pass", information_groups=None
                 if field not in active and any((display.get(field + suffix) or {}).get("authority") == "human_override"
                         for suffix in ("_evidence", "_verification")):
                     raise ValueError("candidate has stale human date authority outside its content version")
+            bundle = display.get("content_update")
+            strict_content_dates = bool(bundle and bundle != current.get("derived_display", {}).get("content_update"))
         from .article_dates import validate_content_update
-        validate_content_update(snapshot)
+        validate_content_update(snapshot, strict_ranges=strict_content_dates)
         from .enrichment_contract import validate_content_baselines, validate_review_contract
         validate_content_baselines(connection, snapshot, sha)
         validate_review_contract(snapshot, receipt)
@@ -1575,16 +1599,21 @@ def export_public_snapshot(database, output, *, reader=None, source_dir=None):
             registry_details[report["report_date"]] = {"payload": payload, "identity": {
                 key: getattr(identity, key) for key in ("report_date", "filename", "report_title", "report_sha256")}}
         from .verification import PUBLICATION_POLICY
+        pdf_articles = reader.pdf_articles_all(include_linked=True)
         value = {"schema_version": "climate-public-snapshot.v1", "publication_policy": PUBLICATION_POLICY,
             "knowledge_chronology": reader.knowledge_chronology(),
             "articles": [_public_article_dto(reader.article(identity)) for identity in ids],
-            "pdf_articles": [_pdf_dto(item) for item in reader.pdf_articles_all(include_linked=True)],
+            "pdf_articles": [_pdf_dto(reader.pdf_article_appearances(item)) for item in pdf_articles],
             "meetings": [_calendar_dto(item) for item in reader.pdf_calendar_items_all()], "meeting_records": [_calendar_dto(item) for item in reader.meetings_all(base_date="1900-01-01")],
             "meeting_coverage": public_meeting_coverage(reader.meetings(base_date="1900-01-01", page_size=1)["coverage"]),
             "pdf_reports": pdf_reports, "pdf_report_details": pdf_details,
             "registry_status": reader.status(), "registry_reports": registry_reports,
             "registry_report_details": registry_details,
             "wiki_pages": public_wiki_pages(database,reader=reader,source_dir=source_dir)}
+        date_scopes = {item["record_reference"]["candidate_sha256"]: context
+            for item in pdf_articles if (context := reader.legacy_pdf_date_context(item))}
+        if date_scopes:
+            value["pdf_date_scopes"] = date_scopes
     value["artifact_sha256"] = digest(value)
     atomic_write_json(Path(output), value)
     return {"status": "exported", "articles": len(value["articles"]),

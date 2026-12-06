@@ -161,7 +161,7 @@ def _parser() -> argparse.ArgumentParser:
                 help="Plan an explicitly versioned v2 article metadata scope")
             owner.add_argument("--publication-date-only", action="store_true",
                 help="Inherit approved article facts and independently review only a source publication date")
-            owner.add_argument("--date-field", action="append", choices=["publication_date", "updated_date", "revision_date"], default=[],
+            owner.add_argument("--date-field", action="append", choices=["publication_date", "updated_date", "revision_date", "reviewed_collection_at"], default=[],
                 help="Inherit approved article facts and selectively review one date field; repeat for multiple fields")
             owner.add_argument("--activity-dates-only", action="store_true",
                 help="Inherit approved article facts and independently review source-backed activity dates")
@@ -175,6 +175,11 @@ def _parser() -> argparse.ArgumentParser:
             if name == "approve-owner-check":
                 owner.add_argument("--lifecycle-root", type=Path,
                     help="Exact external lifecycle root from prepare-owner; required for source-fact approval")
+            else:
+                owner.add_argument("--overview-runtime", type=Path,
+                    help="Local acquisition runtime for a publisher's official PDF Overview proof")
+                owner.add_argument("--expected-database-sha256",
+                    help="Require an exact SQLite file SHA-256 under both writer locks; requires --apply")
             owner.add_argument("--backup-dir", type=Path)
             owner.add_argument("--apply", action="store_true")
     date_inventory = subcommands.add_parser("inventory-date-overlays")
@@ -266,7 +271,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else:
                     operation = ingest_owner_check if args.command == "ingest-owner-check" else approve_owner_check
                     result = operation(args.database, json.loads(args.input.read_text(encoding="utf-8")),
-                        **({"lifecycle_root": args.lifecycle_root} if args.command == "approve-owner-check" else {}),
+                        **({"lifecycle_root": args.lifecycle_root} if args.command == "approve-owner-check"
+                           else {"expected_database_sha256": args.expected_database_sha256,
+                                 "overview_runtime": args.overview_runtime}),
                         queue_dir=args.queue_dir, backup_dir=args.backup_dir, apply=args.apply)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise RegistryInputError(str(exc)) from exc
